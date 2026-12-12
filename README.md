@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![JS Secret Hunter](assets/banner.svg)
 
 # 🕵️ JS Secret Hunter
