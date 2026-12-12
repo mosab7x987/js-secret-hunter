@@ -123,7 +123,7 @@ python -m pytest tests -q
 
 ## Author
 
-**Mosab Ammar Al Ahmed** — independent security researcher working on
+**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher working on
 Android security, CSRF and prompt injection; active on HackerOne,
 Gray Swan and Genbounty.
 
