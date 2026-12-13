@@ -64,3 +64,22 @@ def test_demo_sample_findings():
     findings = analyze_text(SAMPLE_JS, source="demo.js")
     assert len(findings) >= 8
     assert all("FAKEFAKEFAKEFAKE" not in f["redacted"] for f in findings)
+
+
+def test_sort_findings_by_real_severity_order():
+    from jshunter.cli import sort_findings
+    findings = [{"severity": s, "type": "x", "line": 1}
+                for s in ("info", "low", "critical", "medium", "high")]
+    assert [f["severity"] for f in sort_findings(findings)] == [
+        "critical", "high", "medium", "low", "info"]
+
+
+def test_cross_origin_redirect_not_processed():
+    import jshunter.fetcher as fetcher
+    original = fetcher._fetch_with_final_url
+    fetcher._fetch_with_final_url = lambda url, max_bytes, timeout: (
+        "const x = 1;", "https://other.example/app.js")
+    try:
+        assert fetcher.fetch_js_sources("https://target.example/app.js") == []
+    finally:
+        fetcher._fetch_with_final_url = original

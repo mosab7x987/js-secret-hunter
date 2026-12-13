@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .analyzer import analyze_text
+from .analyzer import SEVERITY_ORDER, analyze_text
 from .fetcher import fetch_js_sources
 from .patterns import PATTERNS
 from .report import html_report, json_report, summarize, terminal_report
@@ -29,16 +29,26 @@ const bucket = "https://demo-assets.s3.eu-west-1.amazonaws.com/app.js";
 """
 
 
+def sort_findings(findings: list[dict]) -> list[dict]:
+    """Sort by real severity order, most severe first."""
+    return sorted(findings, key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99),
+                                           f.get("type", ""), f.get("line", 0)))
+
+
 def _emit(summary: dict, args: argparse.Namespace) -> None:
     print(terminal_report(summary))
-    if getattr(args, "json", None):
-        with open(args.json, "w", encoding="utf-8") as fh:
-            fh.write(json_report(summary))
-        print(f"JSON report written to {args.json}")
-    if getattr(args, "html", None):
-        with open(args.html, "w", encoding="utf-8") as fh:
-            fh.write(html_report(summary))
-        print(f"HTML report written to {args.html}")
+    try:
+        if getattr(args, "json", None):
+            with open(args.json, "w", encoding="utf-8") as fh:
+                fh.write(json_report(summary))
+            print(f"JSON report written to {args.json}")
+        if getattr(args, "html", None):
+            with open(args.html, "w", encoding="utf-8") as fh:
+                fh.write(html_report(summary))
+            print(f"HTML report written to {args.html}")
+    except OSError as exc:
+        print(f"Error: could not write report: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,11 +90,19 @@ def main(argv: list[str] | None = None) -> int:
               "this target or have explicit permission to test it.",
               file=sys.stderr)
         return 2
-    sources = fetch_js_sources(args.url, max_files=args.max_files)
+    if not args.url.startswith(("http://", "https://")):
+        print(f"Error: URL must start with http:// or https://: {args.url}",
+              file=sys.stderr)
+        return 2
+    try:
+        sources = fetch_js_sources(args.url, max_files=args.max_files)
+    except Exception as exc:
+        print(f"Error: could not fetch {args.url}: {exc}", file=sys.stderr)
+        return 1
     findings: list[dict] = []
     for source_url, text in sources:
         findings.extend(analyze_text(text, source=source_url))
-    findings.sort(key=lambda f: f["severity"])
+    findings = sort_findings(findings)
     _emit(summarize(findings, args.url, len(sources)), args)
     return 0
 

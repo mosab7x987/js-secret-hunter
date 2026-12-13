@@ -17,7 +17,7 @@ want to know what their front end is leaking before someone else does.
   tokens and webhooks, JWTs, private keys, database URIs, AI provider keys,
   cloud bucket URLs and internal API endpoints.
 - **Same-origin crawler**: fetches the page, inline scripts and same-origin
-  JS assets with hard bounds on file count and size.
+  JS assets with hard bounds on file count and size. Redirects that leave the target origin are not followed into the scan.
 - **Entropy filtering**: generic `api_key`/`secret`/`password` heuristics
   must pass a Shannon-entropy check and a placeholder denylist, cutting the
   false positives that make naive grep unusable.
