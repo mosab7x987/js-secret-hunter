@@ -88,3 +88,24 @@ def apply_baseline(findings: list[dict],
             if (finding["fingerprint"], finding["type"],
                 finding["source"]) not in suppressed_keys]
     return kept, len(findings) - len(kept)
+
+
+def compare_baseline(findings: list[dict], entries: list[dict]) -> dict:
+    """CI-oriented comparison of current findings against a baseline.
+
+    Returns the new (unbaselined) findings, how many known findings
+    were suppressed, and how many baseline entries are stale (no
+    longer matched by any current finding - the secret was removed or
+    the file moved, so the entry can be pruned by rewriting the
+    baseline). Matching is the same fingerprint+type+source rule as
+    :func:`apply_baseline`.
+    """
+    kept, suppressed = apply_baseline(findings, entries)
+    current_keys = {(finding["fingerprint"], finding["type"],
+                     finding["source"]) for finding in findings}
+    stale = sum(1 for entry in entries
+                if (entry["fingerprint"], entry["type"],
+                    entry["source"]) not in current_keys)
+    return {"new": kept, "new_count": len(kept),
+            "suppressed_count": suppressed, "stale_count": stale,
+            "baseline_entries": len(entries)}

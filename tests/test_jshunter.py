@@ -267,9 +267,9 @@ def _write(path, text):
     return path
 
 
-def test_version_is_1_3_0():
+def test_version_is_1_4_0():
     import jshunter
-    assert jshunter.__version__ == "1.3.0"
+    assert jshunter.__version__ == "1.4.0"
 
 
 def test_local_scan_tree_relative_paths_and_pruning(tmp_path):
@@ -489,7 +489,7 @@ def test_sarif_structure_levels_and_no_secret(tmp_path):
     run = document["runs"][0]
     driver = run["tool"]["driver"]
     assert driver["name"] == "JS Secret Hunter"
-    assert driver["version"] == "1.3.0"
+    assert driver["version"] == "1.4.0"
     rule_ids = {rule["id"] for rule in driver["rules"]}
     assert len(rule_ids) == len(PATTERNS) + 1
     assert run["results"], "expected SARIF results"
@@ -512,3 +512,308 @@ def test_sarif_structure_levels_and_no_secret(tmp_path):
                            "--sarif", str(sarif_path)])
     assert code == 0
     assert secret not in sarif_path.read_text(encoding="utf-8")
+
+
+# --- v1.4.0 -------------------------------------------------------------
+
+def _git(repo, *args):
+    import subprocess
+    proc = subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def _make_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    return repo
+
+
+def _commit(repo, message):
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "--short", "HEAD")
+
+
+def test_git_history_finds_added_secret_with_commit_and_path(tmp_path):
+    from jshunter.git_scan import scan_git_history
+    repo = _make_repo(tmp_path)
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    _write(repo / "src" / "app.js", "const a = 1;\n")
+    _commit(repo, "clean")
+    _write(repo / "src" / "app.js",
+           f'const a = 1;\nconst k = "{secret}";\n')
+    introducing = _commit(repo, "add fake key")
+    # Removing it later does not erase it from history.
+    _write(repo / "src" / "app.js", "const a = 1;\n")
+    _commit(repo, "remove fake key")
+    result = scan_git_history(str(repo))
+    assert result.commits_scanned == 3
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding["type"] == "AWS Access Key ID"
+    assert finding["source"] == "src/app.js"
+    assert finding["line"] == 2
+    assert finding["commit"] == introducing
+    assert secret not in str(result.findings)
+    assert secret not in " ".join(result.notes())
+    # CLI: redacted, path + short commit shown, --fail-on trips.
+    code, out, _ = _run_cli(["scan-git-history", str(repo),
+                             "--fail-on", "critical"])
+    assert code == 1 and "src/app.js:2" in out
+    assert f"commit {introducing}" in out and secret not in out
+    # Baseline written from history suppresses the same finding later.
+    baseline = tmp_path / "history-baseline.json"
+    code, _, _ = _run_cli(["scan-git-history", str(repo),
+                           "--write-baseline", str(baseline)])
+    assert code == 0 and secret not in baseline.read_text(encoding="utf-8")
+    code, out, _ = _run_cli(["scan-git-history", str(repo),
+                             "--check-baseline", str(baseline)])
+    assert code == 0 and "0 new" in out
+
+
+def test_git_history_bounds_and_errors(tmp_path):
+    from jshunter.git_scan import scan_git_history
+    repo = _make_repo(tmp_path)
+    secret = "sk_live_" + "FAKE" * 4 + "1234"
+    _write(repo / "a.js", f'const s = "{secret}";\n')
+    _commit(repo, "fake secret")
+    _write(repo / "a.js", "const s = 1;\n")
+    _commit(repo, "clean")
+    # max-commits=1 sees only the newest (clean) commit.
+    result = scan_git_history(str(repo), max_commits=1)
+    assert result.commits_scanned == 1 and result.findings == []
+    # A tiny per-commit patch cap truncates and is reported, not hidden.
+    result = scan_git_history(str(repo), max_patch_bytes=1024)
+    assert result.truncated_commits >= 0  # small patches may fit
+    for kwargs in ({"max_commits": 0}, {"max_commits": 99999},
+                   {"max_patch_bytes": 10},
+                   {"max_patch_bytes": 999_999_999}):
+        try:
+            scan_git_history(str(repo), **kwargs)
+            raise AssertionError(f"bounds must be enforced: {kwargs}")
+        except ValueError:
+            pass
+    # Not a repository / empty repository: clean usage errors.
+    code, _, err = _run_cli(["scan-git-history", str(tmp_path)])
+    assert code == 2 and secret not in err
+    empty_parent = tmp_path / "empty-parent"
+    empty_parent.mkdir()
+    empty = _make_repo(empty_parent)
+    code, _, _ = _run_cli(["scan-git-history", str(empty)])
+    assert code == 2
+
+
+def test_git_history_patch_truncation_reported(tmp_path):
+    from jshunter.git_scan import scan_git_history
+    repo = _make_repo(tmp_path)
+    filler = "".join(f"const x{i} = {i};\n" for i in range(400))
+    _write(repo / "big.js", filler)
+    _commit(repo, "big file")
+    result = scan_git_history(str(repo), max_patch_bytes=1024)
+    assert result.truncated_commits == 1
+    assert any("truncated" in note for note in result.notes())
+
+
+def test_scan_staged_reads_index_not_working_tree(tmp_path):
+    repo = _make_repo(tmp_path)
+    secret = "sk_live_" + "FAKE" * 4 + "1234"
+    _write(repo / "app.js", "const a = 1;\n")
+    _commit(repo, "clean")
+    # Stage a fake secret, then clean the working tree copy: the
+    # staged blob is what would be committed, so it must still trip.
+    _write(repo / "app.js", f'const s = "{secret}";\n')
+    _git(repo, "add", "app.js")
+    _write(repo / "app.js", "const a = 1;\n")
+    code, out, _ = _run_cli(["scan-staged", str(repo),
+                             "--fail-on", "high"])
+    assert code == 1 and "Stripe Live Secret Key" in out
+    assert "app.js" in out and secret not in out
+    # Stage the clean version: passes.
+    _git(repo, "add", "app.js")
+    code, out, _ = _run_cli(["scan-staged", str(repo),
+                             "--fail-on", "high"])
+    assert code == 0 and "No exposed secrets" in out
+    # Not a repository is a usage error.
+    code, _, _ = _run_cli(["scan-staged", str(tmp_path)])
+    assert code == 2
+
+
+def test_install_hook_refuses_overwrite_without_force(tmp_path):
+    import os
+    import stat
+    import jshunter.git_scan as git_scan
+    # Point the installer at a scratch hooks dir: this exercises the
+    # write/refuse/force logic without depending on the host git
+    # configuration (some environments relocate .git/hooks).
+    target = tmp_path / "hooks" / "pre-commit"
+    original = git_scan.hook_path
+    git_scan.hook_path = lambda path=".": target
+    try:
+        written = git_scan.install_hook(str(tmp_path), fail_on="critical")
+        assert written == target and target.exists()
+        assert os.access(target, os.X_OK)
+        assert stat.S_IMODE(target.stat().st_mode) & 0o111
+        body = target.read_text(encoding="utf-8")
+        assert "scan-staged --fail-on critical" in body
+        assert "install-hook" in body
+        # Existing hook: refused without force, content untouched.
+        try:
+            git_scan.install_hook(str(tmp_path))
+            raise AssertionError("overwrite without force must refuse")
+        except ValueError:
+            pass
+        assert target.read_text(encoding="utf-8") == body
+        # A foreign hook is protected the same way.
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        try:
+            git_scan.install_hook(str(tmp_path))
+            raise AssertionError("foreign hook must not be overwritten")
+        except ValueError:
+            pass
+        assert "exit 0" in target.read_text(encoding="utf-8")
+        # Explicit force replaces it.
+        git_scan.install_hook(str(tmp_path), force=True)
+        assert "scan-staged" in target.read_text(encoding="utf-8")
+        # CLI surfaces the refusal as exit 2.
+        code, _, err = _run_cli(["install-hook", str(tmp_path)])
+        assert code == 2 and "--force" in err
+        code, out, _ = _run_cli(["install-hook", str(tmp_path), "--force"])
+        assert code == 0 and "installed" in out
+    finally:
+        git_scan.hook_path = original
+
+
+def test_install_hook_into_real_temp_repo(tmp_path):
+    import os
+    repo = _make_repo(tmp_path)
+    _write(repo / "app.js", "const a = 1;\n")
+    _commit(repo, "clean")
+    code, out, _ = _run_cli(["install-hook", str(repo)])
+    assert code == 0 and "installed" in out
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    assert hook.exists() and os.access(hook, os.X_OK)
+    assert "scan-staged --fail-on high" in hook.read_text(encoding="utf-8")
+    # Installing into a non-repository is a usage error, writes nothing.
+    code, _, _ = _run_cli(["install-hook", str(tmp_path)])
+    assert code == 2
+
+
+def test_hook_script_blocks_staged_secret(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import jshunter
+    from jshunter.git_scan import hook_script
+    repo = _make_repo(tmp_path)
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    _write(repo / "app.js", "const a = 1;\n")
+    _commit(repo, "clean")
+    script = _write(tmp_path / "pre-commit-script", hook_script())
+    env = dict(os.environ)
+    package_root = os.path.dirname(
+        os.path.dirname(os.path.abspath(jshunter.__file__)))
+    env["PYTHONPATH"] = package_root + os.pathsep + env.get("PYTHONPATH", "")
+    # Clean staged content: hook passes.
+    _write(repo / "app.js", "const a = 2;\n")
+    _git(repo, "add", "app.js")
+    proc = subprocess.run(["sh", str(script)], cwd=str(repo), env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # Staged fake secret: hook blocks, without printing the secret.
+    _write(repo / "app.js", f'const k = "{secret}";\n')
+    _git(repo, "add", "app.js")
+    proc = subprocess.run(["sh", str(script)], cwd=str(repo), env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "AWS Access Key ID" in proc.stdout
+    assert secret not in proc.stdout + proc.stderr
+    assert sys.executable  # silence unused-import style checkers
+
+
+def test_entropy_threshold_override_and_bounds(tmp_path):
+    # Entropy ~4.46, length 22: below the default 4.5 threshold.
+    borderline = "aB3dF6hJ9kL2mN5pQ8rS1t"
+    text = f'const x = "{borderline}";'
+    assert "Generic High-Entropy String" not in types(text)
+    lowered = analyze_text(text, entropy_threshold=4.4)
+    assert "Generic High-Entropy String" in {f["type"] for f in lowered}
+    assert borderline not in str(lowered)
+    # Entropy exactly 5.0: a higher threshold suppresses it.
+    strong = 'const sessionToken = "xK9mQ2vR7zL4pW8nB3jH6tY1sD5fG0aZ";'
+    assert "Generic High-Entropy String" in types(strong)
+    assert "Generic High-Entropy String" not in {
+        f["type"] for f in analyze_text(strong, entropy_threshold=5.1)}
+    # Vendor patterns are unaffected by the threshold.
+    vendor = 'const a = "AKIA' + "FAKE" * 3 + '1234";'
+    assert "AWS Access Key ID" in {
+        f["type"] for f in analyze_text(vendor, entropy_threshold=6.0)}
+    # Out-of-range values are rejected by the analyzer and the CLI.
+    for bad in (2.9, 6.1):
+        try:
+            analyze_text(text, entropy_threshold=bad)
+            raise AssertionError("out-of-range threshold must raise")
+        except ValueError:
+            pass
+    _write(tmp_path / "app.js", text)
+    code, out, _ = _run_cli(["scan-local", str(tmp_path),
+                             "--entropy-threshold", "4.4"])
+    assert code == 0 and "Generic High-Entropy String" in out
+    assert borderline not in out
+    for bad in ("2.9", "6.1", "banana"):
+        try:
+            _run_cli(["scan-local", str(tmp_path),
+                      "--entropy-threshold", bad])
+            raise AssertionError("CLI must reject bad threshold")
+        except SystemExit as exc:  # argparse usage error
+            assert exc.code == 2
+
+
+def test_check_baseline_ci_mode(tmp_path):
+    from jshunter.baseline import compare_baseline, load_baseline
+    root = tmp_path / "proj"
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    _write(root / "src" / "app.js", f'const a = "{secret}";')
+    baseline = tmp_path / "baseline.json"
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--write-baseline", str(baseline)])
+    assert code == 0
+    # Nothing new: CI check passes and summarises.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--check-baseline", str(baseline)])
+    assert code == 0
+    assert "Baseline check: 0 new, 1 known (suppressed), 0 stale" in out
+    # A new finding of ANY severity fails the check (no --fail-on).
+    _write(root / "src" / "new.js", 'fetch("/api/v1/internal/export");')
+    code, out, err = _run_cli(["scan-local", str(root),
+                               "--check-baseline", str(baseline)])
+    assert code == 1 and "1 new" in out and "new finding" in err
+    # ...unless --fail-on narrows it to higher severities.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--check-baseline", str(baseline),
+                             "--fail-on", "critical"])
+    assert code == 0
+    # Removing the baselined secret makes its entry stale (reported,
+    # not a failure by itself once the new finding is also gone).
+    (root / "src" / "new.js").unlink()
+    _write(root / "src" / "app.js", "const a = 1;")
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--check-baseline", str(baseline)])
+    assert code == 0 and "1 stale baseline entry" in out
+    comparison = compare_baseline([], load_baseline(str(baseline)))
+    assert comparison["stale_count"] == 1
+    assert comparison["new_count"] == 0
+    # Combining baseline modes is a usage error; missing file too.
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--check-baseline", str(baseline),
+                           "--baseline", str(baseline)])
+    assert code == 2
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--check-baseline",
+                           str(tmp_path / "missing.json")])
+    assert code == 2
+    assert secret not in baseline.read_text(encoding="utf-8")

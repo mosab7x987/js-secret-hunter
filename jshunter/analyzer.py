@@ -116,7 +116,34 @@ def decode_jwt_expiry(secret: str, now: float | None = None) -> dict | None:
     return {"expires_at": expires_at, "expired": exp <= current}
 
 
-def _entropy_candidate(value: str, context: str) -> tuple[str, str] | None:
+ENTROPY_THRESHOLD_MIN = 3.0
+ENTROPY_THRESHOLD_MAX = 6.0
+
+
+def validate_entropy_threshold(value: float | None) -> float | None:
+    """Check a user-supplied entropy threshold is in a sane range.
+
+    The default (None) is length-dependent: 4.5 bits/char below 40
+    chars, 4.3 at 40+. A supplied value replaces both. Lower values
+    catch more (and more false positives - IDs, hashes that slip the
+    exclusions); higher values miss shorter/weaker-looking secrets.
+    Below 3.0 almost any mixed string qualifies; above 6.0 almost no
+    quoted string of realistic length can qualify, so both are
+    rejected instead of silently scanning with a useless setting.
+    """
+    if value is None:
+        return None
+    if not ENTROPY_THRESHOLD_MIN <= value <= ENTROPY_THRESHOLD_MAX:
+        raise ValueError(
+            f"--entropy-threshold must be between "
+            f"{ENTROPY_THRESHOLD_MIN} and {ENTROPY_THRESHOLD_MAX} "
+            "bits per character")
+    return value
+
+
+def _entropy_candidate(value: str, context: str,
+                       entropy_threshold: float | None = None
+                       ) -> tuple[str, str] | None:
     """Classify a quoted string as a generic high-entropy secret, or None.
 
     Returns (severity, confidence). Exclusions target the usual false
@@ -148,7 +175,8 @@ def _entropy_candidate(value: str, context: str) -> tuple[str, str] | None:
             or not re.search(r"[0-9]", value):
         return None
     entropy = shannon_entropy(value)
-    threshold = 4.3 if len(value) >= 40 else 4.5
+    threshold = entropy_threshold if entropy_threshold is not None else \
+        (4.3 if len(value) >= 40 else 4.5)
     if entropy < threshold:
         return None
     if _SECRET_CONTEXT.search(context):
@@ -178,14 +206,21 @@ def _overlaps(a: dict, b: dict) -> bool:
 
 
 def analyze_text(text: str, source: str = "<inline>",
-                 now: float | None = None) -> list[dict]:
+                 now: float | None = None,
+                 entropy_threshold: float | None = None) -> list[dict]:
     """Return deduplicated, redacted findings for one JS source.
 
     The same value matched by several patterns (e.g. an Anthropic key also
     matching the OpenAI shape, or a vendor key also matching a generic
     assignment) is reported once, under the most specific pattern, with an
     ``occurrences`` count for repeats within this source.
+
+    ``entropy_threshold`` (bits/char, 3.0-6.0) overrides the generic
+    high-entropy detector's default length-dependent threshold only;
+    vendor patterns and the generic-assignment entropy filter are
+    unaffected. Raises ValueError for an out-of-range threshold.
     """
+    validate_entropy_threshold(entropy_threshold)
     lines = text.splitlines()
     offsets: list[int] = []
     pos = 0
@@ -289,7 +324,7 @@ def analyze_text(text: str, source: str = "<inline>",
     for match in _QUOTED.finditer(text):
         value = match.group(2)
         context = text[max(0, match.start() - 60):match.start()]
-        classified = _entropy_candidate(value, context)
+        classified = _entropy_candidate(value, context, entropy_threshold)
         if classified is None:
             continue
         severity, confidence = classified

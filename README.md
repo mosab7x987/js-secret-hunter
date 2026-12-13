@@ -42,6 +42,35 @@ want to know what their front end is leaking before someone else does.
   right, not that the token is live. Other formats (Stripe, npm, Slack,
   fine-grained `github_pat_`, ...) are **not** checksum-verified - no
   algorithm is guessed for them, so no verdict there means nothing.
+- **Git history scan** (`scan-git-history [PATH]`, v1.4.0): scans the
+  *added* lines of commit patches (`git log -p`) in a local repository,
+  so a secret is reported at the commit that introduced it - with file
+  path, new-file line number and abbreviated commit hash, always
+  redacted - even if it was deleted later. Bounded by `--max-commits`
+  (default 100, max 5000, newest first) and `--max-patch-bytes` per
+  commit (default 1 MB; larger patches are truncated and the
+  truncation is reported, never silent). All file types are scanned,
+  not just JS. Limits: only `HEAD` history unless `--all` is given;
+  merge commits produce no patch and are not diffed; binary files have
+  no patch and are skipped; a secret that only appears on removed
+  lines within the scanned range (added before it) is missed. Reports,
+  baselines, `--fail-on`, `--check-baseline` and SARIF all work as for
+  other scans; the commit hash is included in terminal/JSON/SARIF
+  output.
+- **Pre-commit hook** (`install-hook [PATH]`, v1.4.0): installed
+  **only** by this explicit command - never automatically. It writes
+  an executable `.git/hooks/pre-commit` that runs
+  `python3 -m jshunter scan-staged --fail-on high` (severity and
+  invocation configurable via `--fail-on`/`--command`; jshunter must be
+  importable/runnable from the repository). `scan-staged` reads blobs
+  from the git index, so it scans exactly what would be committed, not
+  the working tree; binary/oversize staged files are skipped and
+  counted. An existing hook is **never overwritten** without explicit
+  `--force`. If `core.hooksPath` is configured, git looks there
+  instead of `.git/hooks` and the installer warns that the hook will
+  not run until that is resolved. Remove the file to uninstall;
+  `git commit --no-verify` bypasses it once - it is a safety net, not
+  a guarantee.
 - **Baseline / allowlist**: `--write-baseline FILE` records current
   findings (truncated SHA-256 fingerprint + type/source/line/severity,
   never the secret, not even redacted); later runs with `--baseline FILE`
@@ -53,9 +82,16 @@ want to know what their front end is leaking before someone else does.
   outside the scanned tree (or it gets scanned as JSON), and rotate real
   secrets instead of baselining them where possible.
 - **CI gate**: `--fail-on <severity>` exits 1 when any kept finding (after
-  baseline suppression) is at that severity or higher. Exit codes: 0 =
-  clean/pass, 1 = `--fail-on` tripped or fetch/report-write failure,
-  2 = usage/authorization/baseline error.
+  baseline suppression) is at that severity or higher.
+  `--check-baseline FILE` (v1.4.0) is the baseline-aware CI mode: known
+  findings are suppressed and the run exits 1 **only if new findings
+  remain** (any severity, or at/above `--fail-on` when given), with a
+  `Baseline check: N new, M known (suppressed), K stale baseline
+  entries` summary (also in JSON as `baseline_check`). Stale entries -
+  baselined findings that no longer occur - are reported so the
+  baseline can be pruned, but do not fail the run. Exit codes: 0 =
+  clean/pass, 1 = a CI gate tripped or fetch/report-write failure,
+  2 = usage/authorization/baseline/repository error.
 - **SARIF 2.1.0 export** (`--sarif FILE`): rules for every pattern plus the
   entropy detector, level mapped from severity (critical/high = error,
   medium = warning, low/info = note), line locations with **no source
@@ -68,7 +104,14 @@ want to know what their front end is leaking before someone else does.
   It is a heuristic - reported at low/medium confidence, never high - and
   only sees quoted strings, so unquoted or split/concatenated secrets are
   missed. Generic `api_key`/`secret`/`password` assignments must also pass
-  an entropy check and a placeholder denylist.
+  an entropy check and a placeholder denylist. The detector's threshold
+  is tunable with `--entropy-threshold BITS` (v1.4.0; 3.0-6.0
+  bits/char, default 4.5, or 4.3 for strings of 40+ chars; a supplied
+  value replaces both defaults on every scan command). Lower catches
+  more, including more false positives (IDs and hashes that slip the
+  exclusions); higher misses shorter/weaker-looking secrets. Vendor
+  patterns and the generic-assignment filter are unaffected, and
+  out-of-range values are rejected rather than silently used.
 - **Confidence on every finding** (`high`/`medium`/`low`): distinctive
   vendor formats are high, exposure indicators (buckets, endpoints,
   Firebase URLs) and assignment heuristics medium/low, the entropy
@@ -113,6 +156,19 @@ python -m jshunter scan-local ./dist --sarif results.sarif --fail-on high
 # Baseline known findings once, then suppress them on later runs
 python -m jshunter scan-local ./dist --write-baseline baseline.json
 python -m jshunter scan-local ./dist --baseline baseline.json --fail-on high
+
+# CI: fail only on findings that are new relative to the baseline
+python -m jshunter scan-local ./dist --check-baseline baseline.json
+
+# Scan a local repository's commit history for introduced secrets
+python -m jshunter scan-git-history . --max-commits 200 --fail-on high
+
+# Explicitly install a pre-commit hook that scans staged content
+# (refuses to overwrite an existing hook without --force)
+python -m jshunter install-hook .
+
+# Tune the generic entropy detector (default 4.5 / 4.3 bits per char)
+python -m jshunter scan-local ./dist --entropy-threshold 4.2
 
 # List the pattern library
 python -m jshunter list
@@ -189,7 +245,9 @@ is not a real credential.
 
 Only scan systems you own or have explicit permission to test, such as an
 in-scope bug bounty program. `scan` refuses to run without
-`--i-am-authorized`; `scan-local` only reads paths you point it at.
+`--i-am-authorized`; `scan-local`, `scan-git-history` and `scan-staged`
+only read local paths/repositories you point them at, and the
+pre-commit hook is written only when you explicitly run `install-hook`.
 If you find a real secret, rotate it and move it server-side; never use it beyond confirming exposure inside your
 authorization. All demo values are obviously fake.
 
@@ -198,6 +256,8 @@ authorization. All demo values are obviously fake.
 - [x] Source-map unpacking to scan original sources (v1.2.0)
 - [x] Local file/directory scan, GitHub checksum verification, baseline
   suppression, `--fail-on` CI gate, SARIF output (v1.3.0)
+- [x] Local git history scan, explicit pre-commit hook install,
+  `--entropy-threshold`, `--check-baseline` CI mode (v1.4.0)
 - [ ] Webpack chunk discovery beyond the landing page
 - [ ] Verified-live checks for selected key types (opt-in)
 - [ ] Arabic report template

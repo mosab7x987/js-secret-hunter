@@ -21,9 +21,10 @@ _SEV_COLOR = {"critical": "#f87171", "high": "#fb923c", "medium": "#facc15",
 
 
 def summarize(findings: list[dict], target: str, files_scanned: int,
-              suppressed: int = 0, notes: list[str] | None = None) -> dict:
+              suppressed: int = 0, notes: list[str] | None = None,
+              baseline_check: dict | None = None) -> dict:
     value, grade = score(findings)
-    return {
+    summary = {
         "target": target,
         "files_scanned": files_scanned,
         "findings": len(findings),
@@ -36,6 +37,9 @@ def summarize(findings: list[dict], target: str, files_scanned: int,
         "notes": notes or [],
         "results": findings,
     }
+    if baseline_check is not None:
+        summary["baseline_check"] = baseline_check
+    return summary
 
 
 def terminal_report(summary: dict) -> str:
@@ -50,6 +54,8 @@ def terminal_report(summary: dict) -> str:
     lines.extend(summary.get("notes") or [])
     for f in summary["results"]:
         extra = f", confidence {f.get('confidence', 'high')}"
+        if f.get("commit"):
+            extra += f", commit {f['commit']}"
         if f.get("checksum"):
             extra += f", checksum {f['checksum']}"
         if f.get("occurrences", 1) > 1:
@@ -140,6 +146,8 @@ def sarif_report(summary: dict) -> str:
         }
         if f.get("checksum"):
             result["properties"]["checksum"] = f["checksum"]
+        if f.get("commit"):
+            result["properties"]["commit"] = f["commit"]
         if f.get("fingerprint"):
             result["partialFingerprints"] = {
                 "jshunterFingerprint/v1": f["fingerprint"]}
