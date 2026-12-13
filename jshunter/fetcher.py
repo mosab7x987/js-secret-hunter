@@ -17,7 +17,36 @@ import urllib.request
 
 _SCRIPT_SRC = re.compile(r"<script[^>]+src\s*=\s*[\"']([^\"']+)[\"']", re.I)
 _SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
-USER_AGENT = "JS-Secret-Hunter/1.3 (+authorized security research)"
+USER_AGENT = "JS-Secret-Hunter/1.6 (+authorized security research)"
+# Resource bounds (v1.6.0): every fetch is capped per response and by
+# a per-request timeout; the scan as a whole is capped by file count
+# (source-map originals count towards it). There is deliberately no
+# whole-scan wall-clock limit: worst case is roughly
+# max_files x timeout, so lower both for untrusted/slow targets.
+# Responses larger than max_bytes are truncated to max_bytes before
+# analysis (the tail is not scanned and truncation is not reported
+# per file - a documented limitation).
+DEFAULT_MAX_FILES = 50
+DEFAULT_MAX_BYTES = 2_000_000
+DEFAULT_TIMEOUT = 15.0
+MAX_FILES_LIMIT = 100_000
+MAX_BYTES_LIMIT = 100_000_000
+MAX_TIMEOUT = 120.0
+
+
+def validate_fetch_limits(max_files: int, max_bytes: int,
+                          timeout: float) -> None:
+    """Reject out-of-range resource limits instead of scanning anyway."""
+    if not 1 <= max_files <= MAX_FILES_LIMIT:
+        raise ValueError(
+            f"--max-files must be between 1 and {MAX_FILES_LIMIT}")
+    if not 1 <= max_bytes <= MAX_BYTES_LIMIT:
+        raise ValueError(
+            f"--max-bytes must be between 1 and {MAX_BYTES_LIMIT}")
+    if not 0 < timeout <= MAX_TIMEOUT:
+        raise ValueError(
+            f"--timeout must be greater than 0 and at most "
+            f"{MAX_TIMEOUT:g} seconds")
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -114,9 +143,9 @@ def _source_map_sources(js_url: str, js_text: str, max_bytes: int,
     return extract_sources_content(map_text, final_url)
 
 
-def fetch_js_sources(url: str, max_files: int = 50,
-                     max_bytes: int = 2_000_000,
-                     timeout: float = 15.0,
+def fetch_js_sources(url: str, max_files: int = DEFAULT_MAX_FILES,
+                     max_bytes: int = DEFAULT_MAX_BYTES,
+                     timeout: float = DEFAULT_TIMEOUT,
                      include_source_maps: bool = True
                      ) -> list[tuple[str, str]]:
     """Return [(source_url, js_text)] for a page's same-origin scripts.
@@ -128,6 +157,7 @@ def fetch_js_sources(url: str, max_files: int = 50,
     Fetching is bounded by file count (maps' sources count towards it) and
     per-file size; failures are skipped.
     """
+    validate_fetch_limits(max_files, max_bytes, timeout)
     sources: list[tuple[str, str]] = []
     seen_maps: set[str] = set()
 

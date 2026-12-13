@@ -22,7 +22,7 @@ import urllib.parse
 from collections import Counter
 
 from . import __version__
-from .analyzer import score
+from .analyzer import apply_confidence_tier, score
 from .patterns import PATTERNS
 
 _SEV_COLOR = {"critical": "#f87171", "high": "#fb923c", "medium": "#facc15",
@@ -35,6 +35,10 @@ def summarize(findings: list[dict], target: str, files_scanned: int,
               baseline_check: dict | None = None,
               baseline_expired: list[dict] | None = None,
               baseline_legacy: int = 0) -> dict:
+    # Copy before backfilling the unified confidence tier so callers'
+    # finding dicts are not mutated; additive fields only, so
+    # schema_version stays 1.
+    findings = apply_confidence_tier([dict(f) for f in findings])
     value, grade = score(findings)
     summary = {
         "schema_version": JSON_SCHEMA_VERSION,
@@ -46,6 +50,8 @@ def summarize(findings: list[dict], target: str, files_scanned: int,
         "by_severity": dict(Counter(f["severity"] for f in findings)),
         "by_confidence": dict(Counter(f.get("confidence", "high")
                                        for f in findings)),
+        "by_confidence_tier": dict(Counter(f["confidence_tier"]
+                                            for f in findings)),
         "exposure_score": value,
         "grade": grade,
         "notes": notes or [],
@@ -63,6 +69,7 @@ def summarize(findings: list[dict], target: str, files_scanned: int,
 
 
 def terminal_report(summary: dict) -> str:
+    apply_confidence_tier(summary["results"])
     header = (
         f"Target {summary['target']}  Files {summary['files_scanned']}  "
         f"Findings {summary['findings']}  "
@@ -73,7 +80,8 @@ def terminal_report(summary: dict) -> str:
     lines = [header]
     lines.extend(summary.get("notes") or [])
     for f in summary["results"]:
-        extra = f", confidence {f.get('confidence', 'high')}"
+        extra = (f", confidence {f.get('confidence', 'high')}"
+                 f", tier {f.get('confidence_tier', 'needs-review')}")
         if f.get("commit"):
             extra += f", commit {f['commit']}"
         if f.get("checksum"):
@@ -139,11 +147,13 @@ def sarif_report(summary: dict) -> str:
     fingerprint is exposed as a partialFingerprint so consumers can
     track results across runs.
     """
+    apply_confidence_tier(summary["results"])
     results = []
     for f in summary["results"]:
         message = (f"{f['type']} exposed in client-side code "
                    f"({f['redacted']}, confidence "
-                   f"{f.get('confidence', 'high')}")
+                   f"{f.get('confidence', 'high')}, tier "
+                   f"{f.get('confidence_tier', 'needs-review')}")
         if f.get("checksum"):
             message += f", checksum {f['checksum']}"
         message += "). " + f["description"]
@@ -160,6 +170,9 @@ def sarif_report(summary: dict) -> str:
             "properties": {
                 "severity": f["severity"],
                 "confidence": f.get("confidence", "high"),
+                "confidence_tier": f.get("confidence_tier",
+                                         "needs-review"),
+                "confidence_reason": f.get("confidence_reason", ""),
                 "entropy": f["entropy"],
                 "occurrences": f.get("occurrences", 1),
             },
@@ -204,20 +217,25 @@ def _esc(value: object) -> str:
 def html_report(summary: dict) -> str:
     """Self-contained interactive HTML report (no external resources).
 
-    Inline CSS/JS only. Filters: severity, confidence, free-text
+    Inline CSS/JS only. Filters: severity, confidence, confidence tier, free-text
     search over type/source/redacted value/description. All values
     are escaped (attributes included); secrets appear only in their
     redacted form, exactly as in every other report.
     """
+    apply_confidence_tier(summary["results"])
     rows = []
     for f in summary["results"]:
         severity = str(f.get("severity", "info"))
         confidence = str(f.get("confidence", "high"))
+        tier = str(f.get("confidence_tier", "needs-review"))
         search_text = " ".join(str(f.get(name, "")) for name in
                                ("type", "source", "redacted",
                                 "description", "severity",
-                                "confidence")).lower()
-        detail = _esc(confidence)
+                                "confidence", "confidence_tier",
+                                "confidence_reason")).lower()
+        detail = (_esc(confidence) + ", tier " + _esc(tier)
+                  + "<br><small>" + _esc(f.get("confidence_reason", ""))
+                  + "</small>")
         if f.get("checksum"):
             detail += ", checksum " + _esc(f["checksum"])
         if f.get("context_signal"):
@@ -229,6 +247,7 @@ def html_report(summary: dict) -> str:
         rows.append(
             f'<tr data-severity="{_esc(severity)}" '
             f'data-confidence="{_esc(confidence)}" '
+            f'data-confidence-tier="{_esc(tier)}" '
             f'data-search="{_esc(search_text)}">'
             f"<td style='color:{_SEV_COLOR.get(severity, '#e2e8f0')};"
             f"font-weight:700'>{_esc(severity.upper())}</td>"
@@ -263,6 +282,9 @@ def html_report(summary: dict) -> str:
     confidence_options = "".join(
         f'<option value="{name}">{name}</option>'
         for name in ("high", "medium", "low"))
+    tier_options = "".join(
+        f'<option value="{name}">{name}</option>'
+        for name in ("confirmed", "likely", "needs-review"))
     total = len(summary["results"])
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -300,6 +322,10 @@ Grade {_esc(summary['grade'])}</p>
 <select id="filter-confidence">
 <option value="">all confidences</option>{confidence_options}
 </select></label>
+<label>Confidence tier
+<select id="filter-tier">
+<option value="">all tiers</option>{tier_options}
+</select></label>
 <label>Search
 <input id="filter-search" type="search"
  placeholder="type, file, description..."></label>
@@ -319,6 +345,7 @@ move it server-side. Only scan systems you are authorized to test.</p>
 (function () {{
   var severity = document.getElementById("filter-severity");
   var confidence = document.getElementById("filter-confidence");
+  var tier = document.getElementById("filter-tier");
   var search = document.getElementById("filter-search");
   var reset = document.getElementById("filter-reset");
   var count = document.getElementById("filter-count");
@@ -333,6 +360,7 @@ move it server-side. Only scan systems you are authorized to test.</p>
         (!severity.value || row.dataset.severity === severity.value) &&
         (!confidence.value ||
           row.dataset.confidence === confidence.value) &&
+        (!tier.value || row.dataset.confidenceTier === tier.value) &&
         (!query || row.dataset.search.indexOf(query) !== -1);
       row.style.display = visible ? "" : "none";
       if (visible) {{ shown += 1; }}
@@ -342,10 +370,12 @@ move it server-side. Only scan systems you are authorized to test.</p>
   }}
   severity.addEventListener("change", apply);
   confidence.addEventListener("change", apply);
+  tier.addEventListener("change", apply);
   search.addEventListener("input", apply);
   reset.addEventListener("click", function () {{
     severity.value = "";
     confidence.value = "";
+    tier.value = "";
     search.value = "";
     apply();
   }});

@@ -24,8 +24,11 @@ from .baseline import (compare_baseline, load_baseline, validate_expiry,
                        validate_reason, write_baseline)
 from .checksums import github_checksum_suffix
 from .config import check_config_applies, load_config
-from .fetcher import fetch_js_sources
+from .fetcher import (DEFAULT_MAX_BYTES as FETCH_DEFAULT_MAX_BYTES,
+                      DEFAULT_TIMEOUT as FETCH_DEFAULT_TIMEOUT,
+                      fetch_js_sources, validate_fetch_limits)
 from .git_scan import (DEFAULT_MAX_COMMITS, DEFAULT_MAX_PATCH_BYTES,
+                       DEFAULT_TIMEOUT as GIT_DEFAULT_TIMEOUT,
                        configured_hooks_path, install_hook,
                        scan_git_history, scan_staged)
 from .local_scan import (DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES,
@@ -99,6 +102,15 @@ def _add_config_arg(parser: argparse.ArgumentParser) -> None:
              "table (strictly validated; only loaded when named here, "
              "never auto-discovered; command-line flags override it; "
              "requires Python 3.11+)")
+
+
+def _add_timeout_arg(parser: argparse.ArgumentParser, default: float,
+                     ceiling: float, what: str) -> None:
+    parser.add_argument(
+        "--timeout", type=float, default=None, metavar="SECONDS",
+        help=f"per-{what} timeout in seconds (default {default:g}, "
+             f"max {ceiling:g}); there is no whole-scan wall-clock "
+             "limit, so worst case grows with the file/commit caps")
 
 
 def _add_report_args(parser: argparse.ArgumentParser) -> None:
@@ -286,7 +298,13 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--i-am-authorized", action="store_true",
                       help="confirm you own or may test this target")
     scan.add_argument("--max-files", type=int, default=None,
-                      help="max JS files to fetch (default 50)")
+                      help="max JS files to fetch, source-map "
+                           "originals included (default 50)")
+    scan.add_argument("--max-bytes", type=int, default=None,
+                      help="max bytes per fetched response; larger "
+                           "responses are truncated before analysis "
+                           f"(default {FETCH_DEFAULT_MAX_BYTES})")
+    _add_timeout_arg(scan, FETCH_DEFAULT_TIMEOUT, 120, "request")
     scan.add_argument("--source-maps", action=argparse.BooleanOptionalAction,
                       default=None, dest="source_maps",
                       help="follow same-origin source maps (default); "
@@ -326,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
                          help="max patch bytes per commit; larger "
                               "patches are truncated and reported "
                               f"(default {DEFAULT_MAX_PATCH_BYTES})")
+    _add_timeout_arg(history, GIT_DEFAULT_TIMEOUT, 600, "git invocation")
     history.add_argument("--all", action="store_true", dest="all_refs",
                          help="scan all refs, not just HEAD history")
     _add_report_args(history)
@@ -342,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     staged.add_argument("--max-bytes", type=int, default=None,
                         help="max bytes per staged file "
                              f"(default {DEFAULT_MAX_BYTES})")
+    _add_timeout_arg(staged, GIT_DEFAULT_TIMEOUT, 600, "git invocation")
     staged.add_argument("--fail-on", choices=list(SEVERITY_ORDER),
                         metavar="SEVERITY",
                         help="exit 1 if any staged finding is at this "
@@ -403,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
             "max_patch_bytes": DEFAULT_MAX_PATCH_BYTES,
             "include_vendored": False,
             "source_maps": True,
+            "timeout": (FETCH_DEFAULT_TIMEOUT if canonical == "scan"
+                        else GIT_DEFAULT_TIMEOUT),
         }
         for key, value in defaults.items():
             if hasattr(args, key) and getattr(args, key) is None:
@@ -473,7 +495,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.path, max_commits=args.max_commits,
                 max_patch_bytes=args.max_patch_bytes,
                 all_refs=args.all_refs,
-                entropy_threshold=args.entropy_threshold)
+                entropy_threshold=args.entropy_threshold,
+                timeout=args.timeout)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -488,7 +511,8 @@ def main(argv: list[str] | None = None) -> int:
             result = scan_staged(
                 args.path, max_files=args.max_files,
                 max_bytes=args.max_bytes,
-                entropy_threshold=args.entropy_threshold)
+                entropy_threshold=args.entropy_threshold,
+                timeout=args.timeout)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -533,11 +557,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: URL must start with http:// or https://: {args.url}",
               file=sys.stderr)
         return 2
-    if args.max_files < 1:
-        print("Error: --max-files must be positive", file=sys.stderr)
+    try:
+        validate_fetch_limits(args.max_files, args.max_bytes,
+                              args.timeout)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
     try:
         sources = fetch_js_sources(args.url, max_files=args.max_files,
+                                   max_bytes=args.max_bytes,
+                                   timeout=args.timeout,
                                    include_source_maps=args.source_maps)
     except Exception as exc:
         print(f"Error: could not fetch {args.url}: {exc}", file=sys.stderr)

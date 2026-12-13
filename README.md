@@ -11,6 +11,84 @@ secrets, tokens and internal API endpoints — then reports them **redacted**,
 severity-ranked and scored. Built for bug bounty hunters and defenders who
 want to know what their front end is leaking before someone else does.
 
+## When to use it — and when not to
+
+**Use it when** you want a fast, dependency-free answer to "what is my
+front end leaking?": scanning a site you own or are authorized to test,
+a local build directory before deploy, a repository's git history or
+staged changes before commit, or as a CI gate that fails on new
+exposed secrets relative to a reviewed baseline. Findings are
+redacted, severity-ranked and carry a confidence tier
+(`confirmed` / `likely` / `needs-review`) so you can triage instead of
+reading raw regex hits. Measured quality on a synthetic benchmark:
+precision 0.717 / recall 0.884 overall, 0.872 / 0.791 when acting only
+on `confirmed`+`likely` — see [BENCHMARKS.md](BENCHMARKS.md) for the
+numbers and their limits, and [CHANGELOG.md](CHANGELOG.md) for what
+changed per version.
+
+**It is not the right tool when** you need verified-live credentials
+(it never contacts a vendor to check whether a key works, and
+`confirmed` means the *format* is confirmed, not the credential), a
+full secret-scanning platform with organization-wide history,
+revocation workflows or dashboards, detection of obfuscated /
+split / encoded secrets (concatenation and encoding defeat it — the
+benchmark's known-miss category measures exactly that), or scanning
+targets you are not authorized to test. It reads JavaScript and
+web-source files, not arbitrary binaries, and its entropy detector
+only sees quoted strings.
+
+## Quick start
+
+```bash
+git clone https://github.com/mosab7x987/js-secret-hunter.git
+cd js-secret-hunter
+
+# Offline demo with planted FAKE secrets (no network)
+python -m jshunter demo
+
+# Scan a local build directory (no network)
+python -m jshunter scan-local ./dist --fail-on high
+
+# Scan a site you own or are authorized to test
+python -m jshunter scan https://example.com --i-am-authorized \
+    --json report.json --html report.html
+```
+
+## CI example
+
+```yaml
+# .github/workflows/secret-scan.yml
+name: secret-scan
+on: [push, pull_request]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      # Fail only on findings that are new relative to the reviewed,
+      # expiring baseline committed with the repo:
+      - run: python -m jshunter scan-local ./dist --check-baseline baseline.json --sarif results.sarif
+```
+
+Without a baseline, `--fail-on high` fails the job on any kept
+finding at that severity or above. Create a baseline once with
+`--write-baseline baseline.json --baseline-reason "..."
+--baseline-expires YYYY-MM-DD` (reason and expiry are mandatory, so
+the allowlist comes back for review instead of becoming permanent).
+
+## Responsible use
+
+Only scan systems you own or have explicit permission to test, such
+as an in-scope bug bounty program. `scan` refuses to run without
+`--i-am-authorized`; the local commands only read paths and
+repositories you point them at, and the pre-commit hook is written
+only when you explicitly run `install-hook`. If you find a real
+secret, rotate it and move it server-side; never use it beyond
+confirming exposure inside your authorization. Reports are redacted
+by design — still treat them, and baseline files, as sensitive.
+
 ## Features
 
 - **37 patterns + 1 entropy detector**: cloud keys, payment keys
@@ -142,6 +220,20 @@ want to know what their front end is leaking before someone else does.
   vendor formats are high, exposure indicators (buckets, endpoints,
   Firebase URLs) and assignment heuristics medium/low, the entropy
   detector low/medium. The exposure score weights penalties by confidence.
+- **Unified confidence tier** (v1.6.0): every finding also carries
+  `confidence_tier` — `confirmed` (distinctive vendor format, checksum
+  verified where a scheme exists), `likely` (heuristic or exposure
+  indicator worth a quick check) or `needs-review` (bad checksum,
+  expired JWT, innocent-looking name, weak heuristic) — plus a short
+  `confidence_reason`. It appears in JSON, HTML (with a tier filter),
+  SARIF and the terminal report; the legacy `confidence` field and
+  baseline fingerprints are unchanged. `confirmed` confirms the
+  format, never that the credential is live.
+- **Measured, not claimed** (v1.6.0): `benchmarks/` holds 80 synthetic
+  known-answer cases and a runner computing TP/FP/FN/TN, precision,
+  recall and F1 per category; [BENCHMARKS.md](BENCHMARKS.md) publishes
+  the real numbers, the error breakdown by tier, and the limits of
+  the measurement.
 - **JWT expiry decoding**: a hard-coded JWT's `exp` claim is decoded and
   reported (expired tokens drop to low severity). No other claims are read
   or shown, and the signature is not verified - an unexpired-looking token
@@ -182,12 +274,9 @@ want to know what their front end is leaking before someone else does.
   secrets appear only redacted, as in every other format.
 - **Zero dependencies**: Python 3.10+ standard library only.
 
-## Quick start
+## Usage examples
 
 ```bash
-git clone https://github.com/mosab7x987/js-secret-hunter.git
-cd js-secret-hunter
-
 # Offline demo with planted FAKE secrets (no network, no authorization needed)
 python -m jshunter demo
 
@@ -229,20 +318,20 @@ python -m jshunter list
 
 ```text
 Target demo (offline, fake secrets)  Files 1  Findings 14  Exposure score 0/100  Grade F
-[CRITICAL] AWS Access Key ID - AKIAFA****(len=20) (demo-bundle.js:3, entropy 2.87, confidence high)
-[CRITICAL] GitHub Personal Access Token - ghp_FA****(len=40) (demo-bundle.js:5, entropy 3.31, confidence high, checksum valid)
-[CRITICAL] Google OAuth Client Secret - GOCSPX****(len=35) (demo-bundle.js:10, entropy 2.88, confidence high)
-[CRITICAL] MongoDB Connection URI - mongod****(len=60) (demo-bundle.js:12, entropy 4.52, confidence high)
-[CRITICAL] Stripe Live Secret Key - sk_liv****(len=28) (demo-bundle.js:4, entropy 3.59, confidence high)
-[HIGH    ] Google API Key - AIzaFA****(len=39) (demo-bundle.js:6, entropy 2.71, confidence high)
-[HIGH    ] Slack Webhook URL - https:****(len=77) (demo-bundle.js:8, entropy 4.18, confidence high)
-[HIGH    ] Generic API Key Assignment - kX9$mQ****(len=19) (demo-bundle.js:9, entropy 4.25, confidence medium)
-[HIGH    ] Generic High-Entropy String - xK9mQ2****(len=32) (demo-bundle.js:11, entropy 5.0, confidence medium)
-[MEDIUM  ] Cloud Storage Bucket URL - https:****(len=53) (demo-bundle.js:15, entropy 4.05, confidence medium)
-[MEDIUM  ] Generic Password Assignment - Tr0ub4****(len=16) (demo-bundle.js:9, entropy 3.88, confidence low)
-[LOW     ] JSON Web Token - eyJhbG****(len=87) (demo-bundle.js:7, entropy 5.11, confidence high, JWT expired 2023-11-14T22:13:20Z)
-[INFO    ] Internal API Endpoint - /api/v****(len=29) (demo-bundle.js:13, entropy 3.72, confidence medium)
-[INFO    ] Internal API Endpoint - /admin****(len=19) (demo-bundle.js:14, entropy 3.58, confidence medium)
+[CRITICAL] AWS Access Key ID - AKIAFA****(len=20) (demo-bundle.js:3, entropy 2.87, confidence high, tier confirmed)
+[CRITICAL] GitHub Personal Access Token - ghp_FA****(len=40) (demo-bundle.js:5, entropy 3.31, confidence high, tier confirmed, checksum valid)
+[CRITICAL] Google OAuth Client Secret - GOCSPX****(len=35) (demo-bundle.js:10, entropy 2.88, confidence high, tier confirmed)
+[CRITICAL] MongoDB Connection URI - mongod****(len=60) (demo-bundle.js:12, entropy 4.52, confidence high, tier confirmed)
+[CRITICAL] Stripe Live Secret Key - sk_liv****(len=28) (demo-bundle.js:4, entropy 3.59, confidence high, tier confirmed)
+[HIGH    ] Google API Key - AIzaFA****(len=39) (demo-bundle.js:6, entropy 2.71, confidence high, tier confirmed)
+[HIGH    ] Slack Webhook URL - https:****(len=77) (demo-bundle.js:8, entropy 4.18, confidence high, tier confirmed)
+[HIGH    ] Generic API Key Assignment - kX9$mQ****(len=19) (demo-bundle.js:9, entropy 4.25, confidence medium, tier likely)
+[HIGH    ] Generic High-Entropy String - xK9mQ2****(len=32) (demo-bundle.js:11, entropy 5.0, confidence medium, tier likely)
+[MEDIUM  ] Cloud Storage Bucket URL - https:****(len=53) (demo-bundle.js:15, entropy 4.05, confidence medium, tier likely)
+[MEDIUM  ] Generic Password Assignment - Tr0ub4****(len=16) (demo-bundle.js:9, entropy 3.88, confidence low, tier needs-review)
+[LOW     ] JSON Web Token - eyJhbG****(len=87) (demo-bundle.js:7, entropy 5.11, confidence high, tier needs-review, JWT expired 2023-11-14T22:13:20Z)
+[INFO    ] Internal API Endpoint - /api/v****(len=29) (demo-bundle.js:13, entropy 3.72, confidence medium, tier likely)
+[INFO    ] Internal API Endpoint - /admin****(len=19) (demo-bundle.js:14, entropy 3.58, confidence medium, tier likely)
 ```
 
 The demo GitHub token's payload is FAKE text with a locally computed
@@ -292,6 +381,56 @@ is not a real credential.
 | Internal API Endpoint | info | Internal/API endpoint path worth mapping for authorization tests. |
 | Generic High-Entropy String | low/medium/high | Heuristic entropy detector (not a regex pattern) with contextual scoring by assigned name; low/medium confidence (never high), verify manually. |
 
+## Resource limits
+
+Every scan is bounded; limits are adjustable by flag (and, where
+noted, by config file) and validated — out-of-range values are
+errors, never silently clamped or ignored.
+
+| Command | Limit | Default | Range |
+|---|---|---:|---:|
+| `scan` | `--max-files` (scripts + source-map originals) | 50 | 1–100,000 |
+| `scan` | `--max-bytes` per response (truncated before analysis) | 2,000,000 | 1–100,000,000 |
+| `scan` | `--timeout` per request | 15s | >0–120s |
+| `scan-local` / `scan-staged` | `--max-files` | 500 | 1–100,000 |
+| `scan-local` / `scan-staged` | `--max-bytes` per file/blob | 2,000,000 | 1–100,000,000 |
+| `scan-git-history` | `--max-commits` | 100 | 1–5,000 |
+| `scan-git-history` | `--max-patch-bytes` per commit (truncation reported) | 1,000,000 | 1,024–10,000,000 |
+| `scan-git-history` / `scan-staged` | `--timeout` per git invocation | 120s | >0–600s |
+| any | `--entropy-threshold` | 4.5 / 4.3 bits | 3.0–6.0 |
+
+Honest gaps: there is **no whole-scan wall-clock limit** — worst case
+for `scan` is roughly `--max-files` × `--timeout`, and local scans
+are bounded by file count/size, not time. The analyzer itself has no
+internal size or time cap; its callers bound the input, and a single
+2 MB minified line is analyzed as-is. Oversize responses are
+truncated to `--max-bytes` before analysis and the truncation is not
+reported per file (the tail is simply not scanned); oversize local
+files and staged blobs are skipped and counted instead. Config files
+are capped at 64 KiB and baseline files at 10 MB. Scanning is
+sequential — no concurrency — which keeps load on a target low and
+results deterministic, at the cost of speed on many-file targets.
+
+## Architecture (honestly)
+
+Standard-library-only Python, one small module per concern:
+`patterns.py` (37 regex patterns with severity/confidence),
+`analyzer.py` (pattern matching, generic-assignment filtering,
+quoted-string entropy detection with contextual scoring, overlap
+resolution/dedup, redaction, fingerprints, confidence tiers, exposure
+score), `checksums.py` (GitHub token CRC32 only — no other vendor
+scheme is guessed), `fetcher.py` (bounded same-origin fetching and
+source-map unpacking), `local_scan.py` (bounded directory walking),
+`git_scan.py` (history/staged scans and the explicit pre-commit
+hook), `baseline.py` (expiring allowlist), `config.py` (strict TOML)
+and `report.py` (terminal/JSON/SARIF/HTML, always redacted).
+Detection is regex + Shannon entropy over text: no AST, no
+JavaScript execution, no deobfuscation, no vendor verification calls.
+That is why split, concatenated, encoded or unquoted secrets are
+missed (measured in BENCHMARKS.md), and why every finding is a
+triage signal with a confidence tier rather than a verdict.
+
+
 ## Ethics and authorized use
 
 Only scan systems you own or have explicit permission to test, such as an
@@ -312,6 +451,10 @@ authorization. All demo values are obviously fake.
 - [x] Contextual entropy scoring, baseline expiry + mandatory reason
   (v2 format, v1 still readable), TOML config file, JSON
   `schema_version`, interactive standalone HTML report (v1.5.0)
+- [x] Synthetic benchmark with published precision/recall, unified
+  confidence tiers, adjustable resource limits, edge-case tests
+  (v1.6.0) — see [BENCHMARKS.md](BENCHMARKS.md) and
+  [CHANGELOG.md](CHANGELOG.md)
 - [ ] Webpack chunk discovery beyond the landing page
 - [ ] Verified-live checks for selected key types (opt-in)
 - [ ] Arabic report template
@@ -320,6 +463,7 @@ authorization. All demo values are obviously fake.
 
 ```bash
 python -m pytest tests -q
+python3 benchmarks/run_benchmarks.py   # measured precision/recall
 ```
 
 ## Author

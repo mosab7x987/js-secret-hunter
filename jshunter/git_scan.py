@@ -33,6 +33,19 @@ MAX_COMMITS_LIMIT = 5000
 DEFAULT_MAX_PATCH_BYTES = 1_000_000
 MIN_PATCH_BYTES = 1024
 MAX_PATCH_BYTES_LIMIT = 10_000_000
+# Per-git-invocation timeout (v1.6.0, adjustable via --timeout).
+# History scanning streams `git log -p` and has no whole-scan
+# wall-clock limit; it is bounded by commit count and per-commit
+# patch size instead.
+DEFAULT_TIMEOUT = 120.0
+MAX_TIMEOUT = 600.0
+
+
+def validate_timeout(timeout: float) -> None:
+    if not 0 < timeout <= MAX_TIMEOUT:
+        raise ValueError(
+            f"--timeout must be greater than 0 and at most "
+            f"{MAX_TIMEOUT:g} seconds")
 
 _HOOK_MARKER = "# js-secret-hunter pre-commit hook"
 _COMMIT_MARKER = "\x1eJSHUNTER-COMMIT\x1f"
@@ -58,17 +71,19 @@ class GitHistoryResult:
         return notes
 
 
-def _git(repo: str, args: list[str]) -> subprocess.CompletedProcess:
+def _git(repo: str, args: list[str],
+         timeout: float = DEFAULT_TIMEOUT) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", repo, *args],
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True,
+                          timeout=timeout)
 
 
-def require_repo(path: str) -> None:
+def require_repo(path: str, timeout: float = DEFAULT_TIMEOUT) -> None:
     """Raise ValueError unless ``path`` is inside a Git work tree."""
     if not Path(path).is_dir():
         raise ValueError(f"not a directory: {path}")
     try:
-        proc = _git(path, ["rev-parse", "--git-dir"])
+        proc = _git(path, ["rev-parse", "--git-dir"], timeout=timeout)
     except FileNotFoundError:
         raise ValueError("git executable not found on PATH") from None
     except subprocess.TimeoutExpired:
@@ -91,7 +106,8 @@ def scan_git_history(path: str = ".",
                      max_commits: int = DEFAULT_MAX_COMMITS,
                      max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
                      all_refs: bool = False,
-                     entropy_threshold: float | None = None
+                     entropy_threshold: float | None = None,
+                     timeout: float = DEFAULT_TIMEOUT
                      ) -> GitHistoryResult:
     """Scan added lines in recent commit patches of a local repository.
 
@@ -101,7 +117,8 @@ def scan_git_history(path: str = ".",
     out-of-range bounds.
     """
     _validate_history_bounds(max_commits, max_patch_bytes)
-    require_repo(path)
+    validate_timeout(timeout)
+    require_repo(path, timeout=timeout)
     args = ["log", f"--max-count={max_commits}", "-p", "-U0",
             "--no-color", "--no-ext-diff", "--no-textconv",
             f"--format={_COMMIT_MARKER}%H%x1f%h"]
@@ -231,20 +248,24 @@ class StagedResult:
 
 def scan_staged(path: str = ".", max_files: int = 500,
                 max_bytes: int = 2_000_000,
-                entropy_threshold: float | None = None) -> StagedResult:
+                entropy_threshold: float | None = None,
+                timeout: float = DEFAULT_TIMEOUT) -> StagedResult:
     """Scan the staged (index) content of a local repository.
 
     Reads blobs from the index, not the working tree, so what is
     scanned is exactly what would be committed. Bounded like the
     local scan; binary/oversize staged files are skipped and counted.
     """
-    if max_files < 1 or max_bytes < 1:
-        raise ValueError("--max-files and --max-bytes must be positive")
-    require_repo(path)
+    if not 1 <= max_files <= 100_000:
+        raise ValueError("--max-files must be between 1 and 100000")
+    if not 1 <= max_bytes <= 100_000_000:
+        raise ValueError("--max-bytes must be between 1 and 100000000")
+    validate_timeout(timeout)
+    require_repo(path, timeout=timeout)
     proc = subprocess.run(
         ["git", "-C", path, "diff", "--cached", "--name-only", "-z",
          "--diff-filter=ACM"],
-        capture_output=True, timeout=120)
+        capture_output=True, timeout=timeout)
     if proc.returncode != 0:
         raise ValueError("git diff --cached failed")
     names = [n.decode("utf-8", errors="replace")
@@ -254,14 +275,28 @@ def scan_staged(path: str = ".", max_files: int = 500,
         if result.files_scanned >= max_files:
             result.truncated = True
             break
-        # Resolve the index blob id, then read that exact blob.
-        entry = _git(path, ["ls-files", "-s", "--", name])
+        # Resolve the index blob id, check its size first so an
+        # oversize staged blob is never read into memory whole, then
+        # read that exact blob.
+        entry = _git(path, ["ls-files", "-s", "--", name],
+                     timeout=timeout)
         parts = entry.stdout.split()
         if entry.returncode != 0 or len(parts) < 2:
             continue
+        size_proc = _git(path, ["cat-file", "-s", parts[1]],
+                         timeout=timeout)
+        try:
+            blob_size = int(size_proc.stdout.strip())
+        except ValueError:
+            continue
+        if size_proc.returncode != 0:
+            continue
+        if blob_size > max_bytes:
+            result.skipped_oversize += 1
+            continue
         blob = subprocess.run(
             ["git", "-C", path, "cat-file", "blob", parts[1]],
-            capture_output=True, timeout=120)
+            capture_output=True, timeout=timeout)
         if blob.returncode != 0:
             continue
         if len(blob.stdout) > max_bytes:

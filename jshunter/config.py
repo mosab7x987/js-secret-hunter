@@ -53,7 +53,8 @@ CONFIG_KEYS: dict[str, tuple[str, tuple[str, ...]]] = {
     "fail_on": ("severity", _SCAN_COMMANDS),
     "entropy_threshold": ("entropy", _SCAN_COMMANDS),
     "max_files": ("max_files", ("scan", "scan-local", "scan-staged")),
-    "max_bytes": ("max_bytes", ("scan-local", "scan-staged")),
+    "max_bytes": ("max_bytes", ("scan", "scan-local", "scan-staged")),
+    "timeout": ("timeout", ("scan", "scan-git-history", "scan-staged")),
     "max_commits": ("max_commits", ("scan-git-history",)),
     "max_patch_bytes": ("max_patch_bytes", ("scan-git-history",)),
     "include_vendored": ("bool", ("scan-local",)),
@@ -85,6 +86,19 @@ def _validate_value(key: str, kind: str, value: object,
                 or "\x00" in value:
             raise ValueError(f"{where} must be a non-empty path string")
         return value
+    if kind == "timeout":
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)):
+            raise ValueError(f"{where} must be a number of seconds, "
+                             f"got {value!r}")
+        number = float(value)
+        # Per-command ceilings differ (120s fetch, 600s git); the CLI
+        # re-validates against the command being run.
+        if not 0 < number <= 600:
+            raise ValueError(
+                f"{where} must be greater than 0 and at most 600 "
+                "seconds")
+        return number
     if kind == "entropy":
         if isinstance(value, bool) \
                 or not isinstance(value, (int, float)):

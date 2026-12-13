@@ -36,6 +36,7 @@ of baselining them where possible.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import date, datetime, timezone
 
@@ -43,6 +44,9 @@ BASELINE_VERSION = 2
 LEGACY_BASELINE_VERSION = 1
 MAX_BASELINE_DAYS = 366
 MAX_REASON_LENGTH = 500
+# A baseline is a small allowlist; refuse absurd files instead of
+# loading them whole (v1.6.0).
+MAX_BASELINE_BYTES = 10_000_000
 _ENTRY_KEYS = ("fingerprint", "type", "source", "line", "severity")
 _V2_ENTRY_KEYS = frozenset(_ENTRY_KEYS + ("reason", "expires"))
 _SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
@@ -200,6 +204,10 @@ def load_baseline(path: str) -> list[dict]:
     still suppress, but callers report them for migration.
     """
     try:
+        if os.path.getsize(path) > MAX_BASELINE_BYTES:
+            raise ValueError(
+                f"baseline {path} is larger than {MAX_BASELINE_BYTES} "
+                "bytes; refusing to load it")
         with open(path, encoding="utf-8") as handle:
             document = json.load(handle)
     except OSError as exc:
@@ -208,6 +216,7 @@ def load_baseline(path: str) -> list[dict]:
         raise ValueError(f"baseline {path} is not valid JSON: {exc}") \
             from None
     if not isinstance(document, dict) \
+            or isinstance(document.get("version"), bool) \
             or document.get("version") not in (LEGACY_BASELINE_VERSION,
                                                BASELINE_VERSION) \
             or not isinstance(document.get("entries"), list):

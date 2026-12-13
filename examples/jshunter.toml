@@ -10,7 +10,9 @@ entropy_threshold = 4.2
 # More keys (uncomment as needed; each applies only to the commands
 # that support it, and an inapplicable key is an error):
 # max_files = 200          # scan / scan-local / scan-staged
-# max_bytes = 2000000      # scan-local / scan-staged
+# max_bytes = 2000000      # scan / scan-local / scan-staged
+# timeout = 15             # scan (per request) / scan-git-history /
+#                          # scan-staged (per git invocation), seconds
 # max_commits = 200        # scan-git-history
 # max_patch_bytes = 1000000
 # include_vendored = false # scan-local

@@ -35,6 +35,10 @@ SKIP_DIRS = frozenset({
 })
 DEFAULT_MAX_FILES = 500
 DEFAULT_MAX_BYTES = 2_000_000
+# Hard ceilings (v1.6.0) so a typo cannot turn a bounded scan into an
+# unbounded one; the CLI and config file enforce the same ranges.
+MAX_FILES_LIMIT = 100_000
+MAX_BYTES_LIMIT = 100_000_000
 
 
 @dataclass
@@ -105,8 +109,12 @@ def collect_local_sources(paths: list[str],
     (sources unpacked from a source map also count towards the cap);
     hitting the cap sets ``truncated`` instead of failing.
     """
-    if max_files < 1 or max_bytes < 1:
-        raise ValueError("--max-files and --max-bytes must be positive")
+    if not 1 <= max_files <= MAX_FILES_LIMIT:
+        raise ValueError(
+            f"--max-files must be between 1 and {MAX_FILES_LIMIT}")
+    if not 1 <= max_bytes <= MAX_BYTES_LIMIT:
+        raise ValueError(
+            f"--max-bytes must be between 1 and {MAX_BYTES_LIMIT}")
     result = LocalScanResult()
     multiple_roots = len(paths) > 1
 

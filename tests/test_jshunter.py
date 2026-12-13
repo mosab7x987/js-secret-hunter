@@ -282,9 +282,9 @@ def _write_baseline_args(path):
             "--baseline-expires", _future_date()]
 
 
-def test_version_is_1_5_0():
+def test_version_is_1_6_0():
     import jshunter
-    assert jshunter.__version__ == "1.5.0"
+    assert jshunter.__version__ == "1.6.0"
 
 
 def test_local_scan_tree_relative_paths_and_pruning(tmp_path):
@@ -506,7 +506,7 @@ def test_sarif_structure_levels_and_no_secret(tmp_path):
     run = document["runs"][0]
     driver = run["tool"]["driver"]
     assert driver["name"] == "JS Secret Hunter"
-    assert driver["version"] == "1.5.0"
+    assert driver["version"] == "1.6.0"
     rule_ids = {rule["id"] for rule in driver["rules"]}
     assert len(rule_ids) == len(PATTERNS) + 1
     assert run["results"], "expected SARIF results"
@@ -1173,7 +1173,7 @@ def test_json_schema_version_and_context_signal(tmp_path):
         f'const sessionToken = "{_ENTROPY_STRONG}";', source="app.js")
     document = _json.loads(json_report(summarize(findings, "local", 1)))
     assert document["schema_version"] == JSON_SCHEMA_VERSION == 1
-    assert document["tool_version"] == "1.5.0"
+    assert document["tool_version"] == "1.6.0"
     assert document["results"][0]["context_signal"] == "secret-name"
     assert _ENTROPY_STRONG not in _json.dumps(document)
     # And through the CLI --json flag.
@@ -1235,5 +1235,5 @@ def test_pyproject_version_matches_package():
     root = Path(__file__).resolve().parent.parent
     with open(root / "pyproject.toml", "rb") as handle:
         project = tomllib.load(handle)["project"]
-    assert project["version"] == jshunter.__version__ == "1.5.0"
+    assert project["version"] == jshunter.__version__ == "1.6.0"
     assert project["dependencies"] == []  # stdlib only

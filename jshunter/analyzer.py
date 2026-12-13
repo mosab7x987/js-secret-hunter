@@ -17,6 +17,28 @@ from .patterns import PATTERNS
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SEVERITY_PENALTY = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 1}
 CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
+# Unified confidence tier (v1.6.0), derived from the legacy
+# high/medium/low confidence plus checksum and context signals. The
+# legacy ``confidence`` field is kept unchanged for existing consumers
+# (score weighting, HTML filter, JSON readers); the tier is the
+# cross-tool vocabulary:
+#   confirmed    - distinctive vendor format matched (and, where a
+#                  checksum scheme exists, it verified). "Confirmed"
+#                  means the *format* is confirmed, never that the
+#                  credential is live - nothing here contacts a vendor.
+#   likely       - heuristic or exposure-indicator match worth acting
+#                  on after a quick manual check.
+#   needs-review - weak or contradicted signal (bad checksum, expired
+#                  JWT, innocent-looking name, low-confidence
+#                  heuristic); reported, not suppressed, but a human
+#                  should decide before treating it as a secret.
+CONFIDENCE_TIERS = ("confirmed", "likely", "needs-review")
+CONFIDENCE_TIER_ORDER = {name: index
+                         for index, name in enumerate(CONFIDENCE_TIERS)}
+_EXPOSURE_TYPES = frozenset({
+    "Firebase Database URL", "Cloud Storage Bucket URL",
+    "Internal API Endpoint",
+})
 # Low-confidence heuristic hits should not tank the exposure score as hard
 # as a distinctive vendor-format key.
 _CONFIDENCE_FACTOR = {"high": 1.0, "medium": 0.7, "low": 0.4}
@@ -147,6 +169,64 @@ def shannon_entropy(value: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
+def confidence_tier(finding: dict) -> tuple[str, str]:
+    """Unified (tier, reason) for one finding; see CONFIDENCE_TIERS.
+
+    Pure function of fields already on the finding (legacy confidence,
+    checksum verdict, JWT expiry, entropy context signal, type), so it
+    can backfill findings built outside ``analyze_text`` and never
+    changes fingerprint/baseline matching. The reason is a fixed
+    template - it never contains any part of the secret value.
+    """
+    checksum = finding.get("checksum")
+    if checksum == "valid":
+        return ("confirmed",
+                "distinctive vendor format; checksum valid "
+                "(format only, liveness not verified)")
+    if checksum == "invalid":
+        return ("needs-review",
+                "vendor-like format but checksum invalid; "
+                "likely an example or fixture")
+    if finding.get("jwt_expired") is True:
+        return ("needs-review",
+                "JWT format matches but the token is expired")
+    signal = finding.get("context_signal")
+    if signal == "innocent-name":
+        return ("needs-review",
+                "high-entropy value under an innocent-looking name; "
+                "downgraded, verify manually")
+    if signal == "secret-name":
+        return ("likely",
+                "high-entropy value under a secret-like name; "
+                "no vendor format")
+    confidence = finding.get("confidence")
+    if confidence == "high":
+        return ("confirmed",
+                "distinctive vendor format match "
+                "(liveness not verified)")
+    if confidence == "medium":
+        if finding.get("type") in _EXPOSURE_TYPES:
+            return ("likely",
+                    "exposure indicator, not a credential itself; "
+                    "verify access rules manually")
+        return ("likely",
+                "heuristic match with supporting context; "
+                "verify manually")
+    return ("needs-review",
+            "weak heuristic signal only; verify manually")
+
+
+def apply_confidence_tier(findings: list[dict]) -> list[dict]:
+    """Fill ``confidence_tier``/``confidence_reason`` where missing."""
+    for finding in findings:
+        if finding.get("confidence_tier") not in CONFIDENCE_TIERS \
+                or not finding.get("confidence_reason"):
+            tier, reason = confidence_tier(finding)
+            finding["confidence_tier"] = tier
+            finding["confidence_reason"] = reason
+    return findings
+
+
 def redact(secret: str) -> str:
     """Show only a short prefix; never leak the full value in reports."""
     if len(secret) <= 8:
@@ -168,6 +248,16 @@ def fingerprint(type_: str, source: str, secret: str) -> str:
 def _is_placeholder(value: str) -> bool:
     lowered = value.lower()
     return any(marker in lowered for marker in _PLACEHOLDERS)
+
+
+# Publishable keys (Stripe pk_live_/pk_test_) are public by design,
+# like SRI hashes: the entropy detector and generic-assignment
+# heuristics must not flag them. (Benchmark v1.6.0 caught this FP.)
+_PUBLISHABLE_PREFIXES = ("pk_live_", "pk_test_")
+
+
+def _is_publishable(value: str) -> bool:
+    return value.startswith(_PUBLISHABLE_PREFIXES)
 
 
 def decode_jwt_expiry(secret: str, now: float | None = None) -> dict | None:
@@ -242,6 +332,8 @@ def _entropy_candidate(value: str, context: str,
         return None
     lowered = value.lower()
     if _is_placeholder(value) or "fake" in lowered:
+        return None
+    if _is_publishable(value):
         return None
     if "://" in value or lowered.startswith(("data:", "www.", "/")):
         return None
@@ -367,7 +459,8 @@ def analyze_text(text: str, source: str = "<inline>",
             entropy = shannon_entropy(secret)
             if pattern.generic:
                 # Heuristic patterns need entropy + placeholder filtering.
-                if entropy < 3.0 or _is_placeholder(secret):
+                if entropy < 3.0 or _is_placeholder(secret) \
+                        or _is_publishable(secret):
                     continue
                 confidence = "medium" if entropy >= 4.2 else "low"
             else:
@@ -450,6 +543,7 @@ def analyze_text(text: str, source: str = "<inline>",
                                         candidate["occurrences"])
     findings = [{k: v for k, v in f.items() if not k.startswith("_")}
                 for f in kept]
+    apply_confidence_tier(findings)
     findings.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]],
                                  CONFIDENCE_ORDER.get(f["confidence"], 99),
                                  f["type"], f["line"]))
