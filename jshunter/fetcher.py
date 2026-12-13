@@ -1,12 +1,23 @@
-"""Bounded same-origin JavaScript fetcher (stdlib only)."""
+"""Bounded same-origin JavaScript fetcher (stdlib only).
+
+Also follows ``sourceMappingURL`` comments to same-origin source maps and
+returns their embedded ``sourcesContent`` as extra sources, since original
+(unminified) sources often contain the secrets the bundle only hints at.
+Maps without ``sourcesContent`` are skipped: the raw ``mappings`` blob is
+not scanned, as it is mostly VLQ noise.
+"""
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import re
 import urllib.parse
 import urllib.request
 
 _SCRIPT_SRC = re.compile(r"<script[^>]+src\s*=\s*[\"']([^\"']+)[\"']", re.I)
-USER_AGENT = "JS-Secret-Hunter/1.1 (+authorized security research)"
+_SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
+USER_AGENT = "JS-Secret-Hunter/1.2 (+authorized security research)"
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -28,21 +39,122 @@ def _fetch_with_final_url(url: str, max_bytes: int,
     return raw[:max_bytes].decode("utf-8", errors="replace"), final_url
 
 
+def _clean_label(name: str) -> str:
+    """Source names come from the map; keep labels single-line and bounded."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", str(name))[:200]
+
+
+def extract_sources_content(map_text: str,
+                            map_label: str) -> list[tuple[str, str]]:
+    """Return [(label, original_source)] from a source map's sourcesContent."""
+    try:
+        data = json.loads(map_text)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    names = data.get("sources") or []
+    contents = data.get("sourcesContent") or []
+    if not isinstance(contents, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for index, content in enumerate(contents):
+        if not isinstance(content, str) or not content.strip():
+            continue
+        name = names[index] if index < len(names) and \
+            isinstance(names[index], str) else f"source-{index}"
+        out.append((f"{map_label}#{_clean_label(name)}", content))
+    return out
+
+
+def _decode_data_uri_map(uri: str, max_bytes: int) -> str | None:
+    """Decode an inline ``data:`` source map, bounded by max_bytes."""
+    header, _, payload = uri.partition(",")
+    if not payload or len(payload) > max_bytes * 2:
+        return None
+    try:
+        if header.lower().endswith(";base64"):
+            raw = base64.b64decode(payload, validate=False)
+            return raw[:max_bytes].decode("utf-8", errors="replace")
+        return urllib.parse.unquote(payload)[:max_bytes]
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _source_map_sources(js_url: str, js_text: str, max_bytes: int,
+                        timeout: float,
+                        seen_maps: set[str]) -> list[tuple[str, str]]:
+    """sourcesContent for the (last) sourceMappingURL in one JS file.
+
+    Same-origin only, including after redirects - the same rule as scripts.
+    Inline ``data:`` maps need no fetch and are decoded locally.
+    """
+    refs = _SOURCE_MAP.findall(js_text)
+    if not refs:
+        return []
+    ref = refs[-1].strip().strip("\"'").rstrip("*/")
+    if ref.lower().startswith("data:"):
+        map_text = _decode_data_uri_map(ref, max_bytes)
+        if map_text is None:
+            return []
+        return extract_sources_content(map_text, f"{js_url}#inline-map")
+    absolute = urllib.parse.urljoin(js_url, ref)
+    if _origin(absolute) != _origin(js_url):
+        return []  # cross-origin map: out of scope
+    if absolute in seen_maps:
+        return []
+    seen_maps.add(absolute)
+    try:
+        map_text, final_url = _fetch_with_final_url(absolute, max_bytes,
+                                                    timeout)
+    except Exception:
+        return []  # a dead map should not kill the scan
+    if _origin(final_url) != _origin(absolute):
+        return []  # map redirected off-origin
+    return extract_sources_content(map_text, final_url)
+
+
 def fetch_js_sources(url: str, max_files: int = 50,
                      max_bytes: int = 2_000_000,
-                     timeout: float = 15.0) -> list[tuple[str, str]]:
+                     timeout: float = 15.0,
+                     include_source_maps: bool = True
+                     ) -> list[tuple[str, str]]:
     """Return [(source_url, js_text)] for a page's same-origin scripts.
 
-    If ``url`` itself points to a .js file it is fetched directly. Inline
-    scripts on the page are included as ``<page>#inline``. Fetching is
-    bounded by file count and per-file size; failures are skipped.
+    If ``url`` itself points to a .js file it is fetched directly, and a
+    .map URL is unpacked to its sourcesContent. Inline scripts on the page
+    are included as ``<page>#inline``. With ``include_source_maps`` each
+    script's same-origin source map contributes its original sources too.
+    Fetching is bounded by file count (maps' sources count towards it) and
+    per-file size; failures are skipped.
     """
     sources: list[tuple[str, str]] = []
-    if urllib.parse.urlparse(url).path.lower().endswith(".js"):
+    seen_maps: set[str] = set()
+
+    def add(source_url: str, text: str) -> None:
+        if len(sources) >= max_files:
+            return
+        sources.append((source_url, text))
+        if not include_source_maps:
+            return
+        for label, original in _source_map_sources(
+                source_url, text, max_bytes, timeout, seen_maps):
+            if len(sources) >= max_files:
+                break
+            sources.append((label, original))
+
+    path = urllib.parse.urlparse(url).path.lower()
+    if path.endswith(".map"):
+        text, final_url = _fetch_with_final_url(url, max_bytes, timeout)
+        if _origin(final_url) != _origin(url):
+            return []
+        return extract_sources_content(text, final_url)[:max_files]
+    if path.endswith(".js"):
         text, final_url = _fetch_with_final_url(url, max_bytes, timeout)
         if _origin(final_url) != _origin(url):
             return []  # redirected off-origin: do not process foreign code
-        return [(final_url, text)]
+        add(final_url, text)
+        return sources
 
     page, final_url = _fetch_with_final_url(url, max_bytes, timeout)
     if _origin(final_url) != _origin(url):
@@ -52,7 +164,7 @@ def fetch_js_sources(url: str, max_files: int = 50,
                         page, re.I | re.S)
     inline_text = "\n".join(chunk for chunk in inline if chunk.strip())
     if inline_text.strip():
-        sources.append((f"{url}#inline", inline_text))
+        add(f"{url}#inline", inline_text)
 
     origin = urllib.parse.urlparse(url)
     seen: set[str] = set()
@@ -68,7 +180,7 @@ def fetch_js_sources(url: str, max_files: int = 50,
             text, final_url = _fetch_with_final_url(absolute, max_bytes, timeout)
             if _origin(final_url) != _origin(absolute):
                 continue  # script redirected off-origin
-            sources.append((final_url, text))
+            add(final_url, text)
         except Exception:
             continue  # a dead asset should not kill the scan
     return sources

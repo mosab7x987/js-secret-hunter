@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .analyzer import SEVERITY_ORDER, analyze_text
+from .analyzer import SEVERITY_ORDER, analyze_text, dedupe_findings
 from .fetcher import fetch_js_sources
 from .patterns import PATTERNS
 from .report import html_report, json_report, summarize, terminal_report
@@ -19,9 +19,11 @@ const awsKey = "AKIA{_F * 3}1234";
 const stripeKey = "sk_live_{_F * 4}1234";
 const ghToken = "ghp_{_F * 8}1234";
 const googleKey = "AIza{_F * 8}123";
-const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlLWRlbW8ifQ.{_F}signature{_F}";
+const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlLWRlbW8iLCJleHAiOjE3MDAwMDAwMDB9.{_F}signature{_F}";
 const slackHook = "https://hooks.slack.com/services/T{_F * 2}/B{_F * 2}/{_F * 5}1234";
 const config = {{ api_key: "kX9$mQ2!vR7#zL4&pW8", password: "Tr0ub4dor&3-fake" }};
+const oauthSecret = "GOCSPX-{_F * 7}";
+const sessionToken = "xK9mQ2vR7zL4pW8nB3jH6tY1sD5fG0aZ";
 const db = "mongodb+srv://demo:{_F}pass@cluster0.example.mongodb.net/app";
 fetch("/api/v1/internal/users/export");
 fetch("/admin/debug/config");
@@ -63,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--i-am-authorized", action="store_true",
                       help="confirm you own or may test this target")
     scan.add_argument("--max-files", type=int, default=50)
+    scan.add_argument("--no-source-maps", action="store_true",
+                      help="do not follow same-origin source maps")
     scan.add_argument("--json", metavar="FILE")
     scan.add_argument("--html", metavar="FILE")
 
@@ -77,7 +81,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "list":
         for pattern in PATTERNS:
             print(f"[{pattern.severity:8}] {pattern.name} - {pattern.description}")
-        print(f"\n{len(PATTERNS)} patterns")
+        print("[medium  ] Generic High-Entropy String - heuristic detector "
+              "(quoted strings, hash/UUID/URL exclusions, low/medium "
+              "confidence)")
+        print(f"\n{len(PATTERNS)} patterns + 1 entropy detector")
         return 0
 
     if args.command == "demo":
@@ -95,14 +102,15 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     try:
-        sources = fetch_js_sources(args.url, max_files=args.max_files)
+        sources = fetch_js_sources(args.url, max_files=args.max_files,
+                                   include_source_maps=not args.no_source_maps)
     except Exception as exc:
         print(f"Error: could not fetch {args.url}: {exc}", file=sys.stderr)
         return 1
     findings: list[dict] = []
     for source_url, text in sources:
         findings.extend(analyze_text(text, source=source_url))
-    findings = sort_findings(findings)
+    findings = sort_findings(dedupe_findings(findings))
     _emit(summarize(findings, args.url, len(sources)), args)
     return 0
 

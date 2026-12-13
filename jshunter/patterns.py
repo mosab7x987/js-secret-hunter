@@ -18,11 +18,16 @@ class Pattern:
     severity: str  # critical | high | medium | low | info
     description: str
     generic: bool = False
+    # high = distinctive vendor format; medium = exposure indicator rather
+    # than a credential itself. Generic heuristics get their confidence
+    # from entropy in the analyzer instead.
+    confidence: str = "high"
 
 
 def _p(name: str, regex: str, severity: str, description: str,
-       generic: bool = False) -> Pattern:
-    return Pattern(name, re.compile(regex), severity, description, generic)
+       generic: bool = False, confidence: str = "high") -> Pattern:
+    return Pattern(name, re.compile(regex), severity, description, generic,
+                   confidence)
 
 
 PATTERNS: list[Pattern] = [
@@ -35,15 +40,21 @@ PATTERNS: list[Pattern] = [
        "high", "Google API key; check API restrictions and quota abuse."),
     _p("Firebase Database URL",
        r"(?P<secret>https://[a-z0-9\-]+\.firebaseio\.com)",
-       "medium", "Firebase Realtime Database endpoint; verify security rules."),
+       "medium", "Firebase Realtime Database endpoint; verify security rules.",
+       confidence="medium"),
+    _p("Google OAuth Client Secret", r"(?P<secret>GOCSPX-[0-9A-Za-z\-_]{28})",
+       "critical", "Google OAuth client secret; must stay server-side."),
     _p("Stripe Live Secret Key", r"(?P<secret>sk_live_[0-9a-zA-Z]{16,})",
        "critical", "Stripe live secret key must never ship to browsers."),
     _p("Stripe Restricted Key", r"(?P<secret>rk_live_[0-9a-zA-Z]{16,})",
-       "high", "Stripe restricted key exposed client-side."),
+       "high", "Stripe restricted live key exposed client-side."),
+    _p("Stripe Restricted Test Key", r"(?P<secret>rk_test_[0-9a-zA-Z]{16,})",
+       "medium", "Stripe restricted test key exposed client-side; lower "
+       "impact than live, still should not ship."),
     _p("GitHub Personal Access Token", r"(?P<secret>ghp_[0-9A-Za-z]{36,})",
        "critical", "GitHub classic personal access token."),
     _p("GitHub Fine-Grained Token", r"(?P<secret>github_pat_[0-9A-Za-z_]{20,})",
-       "critical", "GitHub fine-grained personal access token."),
+       "critical", "GitHub fine-grained personal access token (github_pat_ prefix)."),
     _p("GitHub OAuth Token", r"(?P<secret>gho_[0-9A-Za-z]{36,})",
        "critical", "GitHub OAuth access token."),
     _p("JSON Web Token",
@@ -72,7 +83,7 @@ PATTERNS: list[Pattern] = [
        "critical", "npm registry access token."),
     _p("PyPI Upload Token", r"(?P<secret>pypi-[0-9A-Za-z\-_]{20,})",
        "critical", "PyPI upload token."),
-    _p("OpenAI API Key", r"(?P<secret>sk-(?:proj-)?[A-Za-z0-9\-_]{20,})",
+    _p("OpenAI API Key", r"(?P<secret>sk-(?!ant-)(?:proj-)?[A-Za-z0-9\-_]{20,})",
        "critical", "OpenAI-style API key."),
     _p("Anthropic API Key", r"(?P<secret>sk-ant-[A-Za-z0-9\-_]{20,})",
        "critical", "Anthropic API key."),
@@ -94,7 +105,8 @@ PATTERNS: list[Pattern] = [
        "high", "Redis URI containing a password."),
     _p("Cloud Storage Bucket URL",
        r"(?P<secret>https://[a-z0-9.\-]*(?:\.s3[.\-][a-z0-9\-]*\.amazonaws\.com|storage\.googleapis\.com/[a-z0-9.\-_]+|[a-z0-9]+\.blob\.core\.windows\.net)[^\s\"']*)",
-       "medium", "Cloud storage bucket URL; verify public listing/write access."),
+       "medium", "Cloud storage bucket URL; verify public listing/write access.",
+       confidence="medium"),
     _p("Generic API Key Assignment",
        r"(?i)(?:api[_-]?key|apikey|x-api-key)\s*[:=]\s*[\"'](?P<secret>[^\"'\s]{8,})[\"']",
        "high", "Hard-coded API key assignment.", generic=True),
@@ -109,5 +121,6 @@ PATTERNS: list[Pattern] = [
        "high", "Hard-coded bearer token.", generic=True),
     _p("Internal API Endpoint",
        r"[\"'`](?P<secret>/(?:api|internal|admin|graphql|v\d+)(?:/[A-Za-z0-9._\-{}:]+)+)[\"'`]",
-       "info", "Internal/API endpoint path worth mapping for authorization tests."),
+       "info", "Internal/API endpoint path worth mapping for authorization tests.",
+       confidence="medium"),
 ]

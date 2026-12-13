@@ -13,14 +13,41 @@ want to know what their front end is leaking before someone else does.
 
 ## Features
 
-- **34 patterns**: cloud keys, payment keys, GitHub/Slack/Discord
-  tokens and webhooks, JWTs, private keys, database URIs, AI provider keys,
-  cloud bucket URLs and internal API endpoints.
+- **36 patterns + 1 entropy detector**: cloud keys, payment keys
+  (incl. Stripe restricted live/test), GitHub tokens (classic, OAuth and
+  fine-grained `github_pat_`), Google API keys and OAuth client secrets
+  (`GOCSPX-`), Slack/Discord tokens and webhooks, JWTs, private keys,
+  database URIs, AI provider keys, cloud bucket URLs and internal API
+  endpoints.
 - **Same-origin crawler**: fetches the page, inline scripts and same-origin
   JS assets with hard bounds on file count and size. Redirects that leave the target origin are not followed into the scan.
-- **Entropy filtering**: generic `api_key`/`secret`/`password` heuristics
-  must pass a Shannon-entropy check and a placeholder denylist, cutting the
-  false positives that make naive grep unusable.
+- **Generic high-entropy detection**: quoted, token-shaped strings with
+  high Shannon entropy are flagged even without a vendor format or an
+  obvious variable name, with exclusions for hex hashes, UUIDs, URLs,
+  domains, data URIs, SRI/integrity hashes, file names and placeholders.
+  It is a heuristic - reported at low/medium confidence, never high - and
+  only sees quoted strings, so unquoted or split/concatenated secrets are
+  missed. Generic `api_key`/`secret`/`password` assignments must also pass
+  an entropy check and a placeholder denylist.
+- **Confidence on every finding** (`high`/`medium`/`low`): distinctive
+  vendor formats are high, exposure indicators (buckets, endpoints,
+  Firebase URLs) and assignment heuristics medium/low, the entropy
+  detector low/medium. The exposure score weights penalties by confidence.
+- **JWT expiry decoding**: a hard-coded JWT's `exp` claim is decoded and
+  reported (expired tokens drop to low severity). No other claims are read
+  or shown, and the signature is not verified - an unexpired-looking token
+  still needs manual confirmation.
+- **Source maps**: `sourceMappingURL` comments are followed to
+  **same-origin** `.map` files (redirects off-origin are discarded, as for
+  scripts) and the embedded `sourcesContent` originals are scanned too;
+  inline `data:` maps are decoded locally. Maps without `sourcesContent`
+  contribute nothing - the raw `mappings` blob is not scanned. Opt out
+  with `--no-source-maps`.
+- **Deduplication**: the same value matched by several patterns (e.g. an
+  Anthropic key also matching the OpenAI shape) is reported once under the
+  most specific pattern, with an `occurrences` count for repeats. The same
+  value in different files is still reported per file, since each location
+  needs cleaning.
 - **Redacted by design**: reports show only a short prefix and length, never
   the full secret.
 - **Exposure score 0-100 with grade A-F**, terminal summary, JSON and a
@@ -47,19 +74,21 @@ python -m jshunter list
 ## Sample output (offline demo, fake secrets)
 
 ```text
-Target demo (offline, fake secrets)  Files 1  Findings 12  Exposure score 0/100  Grade F
-[CRITICAL] AWS Access Key ID - AKIAFA****(len=20) (demo-bundle.js:3, entropy 2.87)
-[CRITICAL] GitHub Personal Access Token - ghp_FA****(len=40) (demo-bundle.js:5, entropy 2.92)
-[CRITICAL] MongoDB Connection URI - mongod****(len=60) (demo-bundle.js:10, entropy 4.52)
-[CRITICAL] Stripe Live Secret Key - sk_liv****(len=28) (demo-bundle.js:4, entropy 3.59)
-[HIGH    ] Generic API Key Assignment - kX9$mQ****(len=19) (demo-bundle.js:9, entropy 4.25)
-[HIGH    ] Google API Key - AIzaFA****(len=39) (demo-bundle.js:6, entropy 2.71)
-[HIGH    ] JSON Web Token - eyJhbG****(len=65) (demo-bundle.js:7, entropy 4.93)
-[HIGH    ] Slack Webhook URL - https:****(len=77) (demo-bundle.js:8, entropy 4.18)
-[MEDIUM  ] Cloud Storage Bucket URL - https:****(len=53) (demo-bundle.js:13, entropy 4.05)
-[MEDIUM  ] Generic Password Assignment - Tr0ub4****(len=16) (demo-bundle.js:9, entropy 3.88)
-[INFO    ] Internal API Endpoint - /api/v****(len=29) (demo-bundle.js:11, entropy 3.72)
-[INFO    ] Internal API Endpoint - /admin****(len=19) (demo-bundle.js:12, entropy 3.58)
+Target demo (offline, fake secrets)  Files 1  Findings 14  Exposure score 0/100  Grade F
+[CRITICAL] AWS Access Key ID - AKIAFA****(len=20) (demo-bundle.js:3, entropy 2.87, confidence high)
+[CRITICAL] GitHub Personal Access Token - ghp_FA****(len=40) (demo-bundle.js:5, entropy 2.92, confidence high)
+[CRITICAL] Google OAuth Client Secret - GOCSPX****(len=35) (demo-bundle.js:10, entropy 2.88, confidence high)
+[CRITICAL] MongoDB Connection URI - mongod****(len=60) (demo-bundle.js:12, entropy 4.52, confidence high)
+[CRITICAL] Stripe Live Secret Key - sk_liv****(len=28) (demo-bundle.js:4, entropy 3.59, confidence high)
+[HIGH    ] Google API Key - AIzaFA****(len=39) (demo-bundle.js:6, entropy 2.71, confidence high)
+[HIGH    ] Slack Webhook URL - https:****(len=77) (demo-bundle.js:8, entropy 4.18, confidence high)
+[HIGH    ] Generic API Key Assignment - kX9$mQ****(len=19) (demo-bundle.js:9, entropy 4.25, confidence medium)
+[HIGH    ] Generic High-Entropy String - xK9mQ2****(len=32) (demo-bundle.js:11, entropy 5.0, confidence medium)
+[MEDIUM  ] Cloud Storage Bucket URL - https:****(len=53) (demo-bundle.js:15, entropy 4.05, confidence medium)
+[MEDIUM  ] Generic Password Assignment - Tr0ub4****(len=16) (demo-bundle.js:9, entropy 3.88, confidence low)
+[LOW     ] JSON Web Token - eyJhbG****(len=87) (demo-bundle.js:7, entropy 5.11, confidence high, JWT expired 2023-11-14T22:13:20Z)
+[INFO    ] Internal API Endpoint - /api/v****(len=29) (demo-bundle.js:13, entropy 3.72, confidence medium)
+[INFO    ] Internal API Endpoint - /admin****(len=19) (demo-bundle.js:14, entropy 3.58, confidence medium)
 ```
 
 ## Pattern library
@@ -69,9 +98,11 @@ Target demo (offline, fake secrets)  Files 1  Findings 12  Exposure score 0/100 
 | AWS Access Key ID | critical | AWS access key identifier embedded in client-side JS. |
 | AWS Secret Access Key | critical | AWS secret access key assignment. |
 | Google API Key | high | Google API key; check API restrictions and quota abuse. |
+| Google OAuth Client Secret | critical | Google OAuth client secret; must stay server-side. |
 | Firebase Database URL | medium | Firebase Realtime Database endpoint; verify security rules. |
 | Stripe Live Secret Key | critical | Stripe live secret key must never ship to browsers. |
-| Stripe Restricted Key | high | Stripe restricted key exposed client-side. |
+| Stripe Restricted Key | high | Stripe restricted live key exposed client-side. |
+| Stripe Restricted Test Key | medium | Stripe restricted test key exposed client-side; lower impact than live, still should not ship. |
 | GitHub Personal Access Token | critical | GitHub classic personal access token. |
 | GitHub Fine-Grained Token | critical | GitHub fine-grained personal access token. |
 | GitHub OAuth Token | critical | GitHub OAuth access token. |
@@ -100,6 +131,7 @@ Target demo (offline, fake secrets)  Files 1  Findings 12  Exposure score 0/100 
 | Generic Password Assignment | medium | Hard-coded password assignment. |
 | Bearer Token Assignment | high | Hard-coded bearer token. |
 | Internal API Endpoint | info | Internal/API endpoint path worth mapping for authorization tests. |
+| Generic High-Entropy String | medium/high | Heuristic entropy detector (not a regex pattern); low/medium confidence, verify manually. |
 
 ## Ethics and authorized use
 
@@ -111,7 +143,7 @@ authorization. All demo values are obviously fake.
 
 ## Roadmap
 
-- [ ] Source-map unpacking to scan original sources
+- [x] Source-map unpacking to scan original sources (v1.2.0)
 - [ ] Webpack chunk discovery beyond the landing page
 - [ ] SARIF output for CI pipelines
 - [ ] Verified-live checks for selected key types (opt-in)
