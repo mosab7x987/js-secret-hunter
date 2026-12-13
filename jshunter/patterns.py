@@ -57,6 +57,9 @@ PATTERNS: list[Pattern] = [
        "critical", "GitHub fine-grained personal access token (github_pat_ prefix)."),
     _p("GitHub OAuth Token", r"(?P<secret>gho_[0-9A-Za-z]{36,})",
        "critical", "GitHub OAuth access token."),
+    _p("GitHub App Token", r"(?P<secret>gh[usr]_[0-9A-Za-z]{36,})",
+       "critical", "GitHub App user-to-server (ghu_), server-to-server "
+       "(ghs_) or refresh (ghr_) token."),
     _p("JSON Web Token",
        r"(?P<secret>eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)",
        "high", "Hard-coded JWT; may grant API access until expiry."),

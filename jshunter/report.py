@@ -1,39 +1,57 @@
-"""Terminal, JSON and dark-HTML reporting. Findings are always redacted."""
+"""Terminal, JSON, SARIF and dark-HTML reporting.
+
+Findings are always redacted; no report format contains the secret
+itself (SARIF messages carry only the redacted prefix, and no source
+snippet is ever emitted).
+"""
 from __future__ import annotations
 
 import html
 import json
+import re
+import urllib.parse
 from collections import Counter
 
+from . import __version__
 from .analyzer import score
+from .patterns import PATTERNS
 
 _SEV_COLOR = {"critical": "#f87171", "high": "#fb923c", "medium": "#facc15",
               "low": "#38bdf8", "info": "#94a3b8"}
 
 
-def summarize(findings: list[dict], target: str, files_scanned: int) -> dict:
+def summarize(findings: list[dict], target: str, files_scanned: int,
+              suppressed: int = 0, notes: list[str] | None = None) -> dict:
     value, grade = score(findings)
     return {
         "target": target,
         "files_scanned": files_scanned,
         "findings": len(findings),
+        "suppressed": suppressed,
         "by_severity": dict(Counter(f["severity"] for f in findings)),
         "by_confidence": dict(Counter(f.get("confidence", "high")
                                        for f in findings)),
         "exposure_score": value,
         "grade": grade,
+        "notes": notes or [],
         "results": findings,
     }
 
 
 def terminal_report(summary: dict) -> str:
-    lines = [
+    header = (
         f"Target {summary['target']}  Files {summary['files_scanned']}  "
         f"Findings {summary['findings']}  "
-        f"Exposure score {summary['exposure_score']}/100  Grade {summary['grade']}",
-    ]
+        f"Exposure score {summary['exposure_score']}/100  "
+        f"Grade {summary['grade']}")
+    if summary.get("suppressed"):
+        header += f"  Suppressed {summary['suppressed']} (baseline)"
+    lines = [header]
+    lines.extend(summary.get("notes") or [])
     for f in summary["results"]:
         extra = f", confidence {f.get('confidence', 'high')}"
+        if f.get("checksum"):
+            extra += f", checksum {f['checksum']}"
         if f.get("occurrences", 1) > 1:
             extra += f", x{f['occurrences']}"
         if f.get("jwt_expired") is True:
@@ -52,6 +70,104 @@ def json_report(summary: dict) -> str:
     return json.dumps(summary, indent=2)
 
 
+_SARIF_LEVEL = {"critical": "error", "high": "error", "medium": "warning",
+                "low": "note", "info": "note"}
+_ENTROPY_RULE = (
+    "Generic High-Entropy String", "medium",
+    "Quoted high-entropy string with no vendor format; heuristic only - "
+    "verify manually, it may be a hash, ID or public token.")
+
+
+def _rule_id(type_: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", type_.lower()).strip("-")
+
+
+def _sarif_rules() -> list[dict]:
+    rules = []
+    catalogue = [(p.name, p.severity, p.description) for p in PATTERNS]
+    catalogue.append(_ENTROPY_RULE)
+    for name, severity, description in catalogue:
+        rules.append({
+            "id": _rule_id(name),
+            "name": re.sub(r"[^A-Za-z0-9]+", "", name),
+            "shortDescription": {"text": name},
+            "fullDescription": {"text": description},
+            "defaultConfiguration": {"level": _SARIF_LEVEL[severity]},
+            "properties": {"severity": severity,
+                           "tags": ["security", "secret-exposure"]},
+        })
+    return rules
+
+
+def _artifact_uri(source: str) -> str:
+    if source.startswith(("http://", "https://")):
+        return source
+    return urllib.parse.quote(source, safe="/._-~#")
+
+
+def sarif_report(summary: dict) -> str:
+    """SARIF 2.1.0 log for CI/code-scanning upload.
+
+    Messages contain only the redacted prefix, never the secret, and
+    regions carry a line number with no snippet. The finding
+    fingerprint is exposed as a partialFingerprint so consumers can
+    track results across runs.
+    """
+    results = []
+    for f in summary["results"]:
+        message = (f"{f['type']} exposed in client-side code "
+                   f"({f['redacted']}, confidence "
+                   f"{f.get('confidence', 'high')}")
+        if f.get("checksum"):
+            message += f", checksum {f['checksum']}"
+        message += "). " + f["description"]
+        result = {
+            "ruleId": _rule_id(f["type"]),
+            "level": _SARIF_LEVEL.get(f["severity"], "warning"),
+            "message": {"text": message},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": _artifact_uri(f["source"])},
+                    "region": {"startLine": max(1, f["line"])},
+                },
+            }],
+            "properties": {
+                "severity": f["severity"],
+                "confidence": f.get("confidence", "high"),
+                "entropy": f["entropy"],
+                "occurrences": f.get("occurrences", 1),
+            },
+        }
+        if f.get("checksum"):
+            result["properties"]["checksum"] = f["checksum"]
+        if f.get("fingerprint"):
+            result["partialFingerprints"] = {
+                "jshunterFingerprint/v1": f["fingerprint"]}
+        results.append(result)
+    document = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "JS Secret Hunter",
+                "version": __version__,
+                "informationUri":
+                    "https://github.com/mosab7x987/js-secret-hunter",
+                "rules": _sarif_rules(),
+            }},
+            "results": results,
+            "properties": {
+                "target": summary["target"],
+                "filesScanned": summary["files_scanned"],
+                "suppressed": summary.get("suppressed", 0),
+                "exposureScore": summary["exposure_score"],
+                "grade": summary["grade"],
+            },
+        }],
+    }
+    return json.dumps(document, indent=2)
+
+
 def html_report(summary: dict) -> str:
     rows = "\n".join(
         "<tr>"
@@ -62,6 +178,7 @@ def html_report(summary: dict) -> str:
         f"<td>{html.escape(f['source'])}:{f['line']}</td>"
         f"<td>{f['entropy']}</td>"
         f"<td>{html.escape(f.get('confidence', 'high'))}"
+        f"{', checksum ' + html.escape(f['checksum']) if f.get('checksum') else ''}"
         f"{' x' + str(f['occurrences']) if f.get('occurrences', 1) > 1 else ''}</td>"
         f"<td>{html.escape(f['description'])}</td></tr>"
         for f in summary["results"]) or \

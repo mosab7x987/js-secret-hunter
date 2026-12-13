@@ -17,7 +17,7 @@ import urllib.request
 
 _SCRIPT_SRC = re.compile(r"<script[^>]+src\s*=\s*[\"']([^\"']+)[\"']", re.I)
 _SOURCE_MAP = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
-USER_AGENT = "JS-Secret-Hunter/1.2 (+authorized security research)"
+USER_AGENT = "JS-Secret-Hunter/1.3 (+authorized security research)"
 
 
 def _origin(url: str) -> tuple[str, str]:

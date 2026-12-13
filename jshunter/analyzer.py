@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import math
 import re
@@ -10,6 +11,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 
+from .checksums import verify_github_token
 from .patterns import PATTERNS
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -67,6 +69,17 @@ def redact(secret: str) -> str:
     if len(secret) <= 8:
         return secret[:2] + "****"
     return f"{secret[:6]}****(len={len(secret)})"
+
+
+def fingerprint(type_: str, source: str, secret: str) -> str:
+    """Stable truncated SHA-256 identifying one finding without the secret.
+
+    Used by baseline files and SARIF partialFingerprints. Type and
+    source are mixed in, so the same value elsewhere fingerprints
+    differently. See baseline.py for the low-entropy caveat.
+    """
+    material = f"{type_}\x00{source}\x00{secret}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()[:16]
 
 
 def _is_placeholder(value: str) -> bool:
@@ -211,6 +224,7 @@ def analyze_text(text: str, source: str = "<inline>",
             "source": source,
             "line": line_number(start),
             "redacted": redact(secret),
+            "fingerprint": fingerprint(type_, source, secret),
             "entropy": round(shannon_entropy(secret), 2),
             "occurrences": 1,
             "_secret": secret, "_start": start, "_end": end,
@@ -251,6 +265,23 @@ def analyze_text(text: str, source: str = "<inline>",
                         description = ("Hard-coded JWT with no readable exp "
                                        "claim; treat as live until proven "
                                        "otherwise.")
+            checksum = verify_github_token(secret)
+            if checksum is not None:
+                extra = {**(extra or {}),
+                         "checksum": "valid" if checksum else "invalid"}
+                if checksum:
+                    confidence = "high"
+                    description += (" Checksum verifies against GitHub's "
+                                    "documented token format.")
+                else:
+                    # A gh*_ value with a bad CRC32 suffix is almost
+                    # certainly an example/fixture, not an issued token.
+                    # Keep the finding, drop confidence to low.
+                    confidence = "low"
+                    description += (" Checksum does NOT verify against "
+                                    "GitHub's documented token format; "
+                                    "likely an example or fixture, not an "
+                                    "issued token - verify manually.")
             add(pattern.name, severity, confidence, description, secret,
                 match.start("secret"), match.end("secret"), pattern.generic,
                 extra)
@@ -307,6 +338,13 @@ def dedupe_findings(findings: list[dict]) -> list[dict]:
                                CONFIDENCE_ORDER.get(f.get("confidence"), 99),
                                f["type"], f["line"]))
     return result
+
+
+def findings_at_or_above(findings: list[dict], severity: str) -> list[dict]:
+    """Findings at ``severity`` or more severe (for --fail-on / CI)."""
+    threshold = SEVERITY_ORDER[severity]
+    return [finding for finding in findings
+            if SEVERITY_ORDER.get(finding["severity"], 99) <= threshold]
 
 
 def score(findings: list[dict]) -> tuple[int, str]:

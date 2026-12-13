@@ -257,3 +257,258 @@ def test_source_map_inline_data_uri_and_no_sources_content():
     # A map without sourcesContent contributes nothing.
     assert fetcher.extract_sources_content(
         '{"sources":["a.ts"],"mappings":"AAAA"}', "m.map") == []
+
+
+# --- v1.3.0 -------------------------------------------------------------
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_version_is_1_3_0():
+    import jshunter
+    assert jshunter.__version__ == "1.3.0"
+
+
+def test_local_scan_tree_relative_paths_and_pruning(tmp_path):
+    from jshunter.local_scan import collect_local_sources
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    _write(tmp_path / "src" / "app.js", f'const a="{secret}";')
+    _write(tmp_path / "config.json", '{"api_key": "kX9$mQ2!vR7#zL4&pW8"}')
+    _write(tmp_path / "index.html", "<script>fetch('/api/v1/users')</script>")
+    _write(tmp_path / "node_modules" / "pkg" / "x.js",
+           'const b="sk_live_' + "FAKE" * 4 + '1234";')
+    _write(tmp_path / ".git" / "hooks" / "y.js",
+           'const c="sk_live_' + "FAKE" * 4 + '1234";')
+    _write(tmp_path / "notes.md", f'const d="{secret}";')  # extension skipped
+    result = collect_local_sources([str(tmp_path)])
+    labels = {label for label, _ in result.sources}
+    assert labels == {"src/app.js", "config.json", "index.html"}
+    assert result.files_scanned == 3 and result.pruned_dirs == 2
+    findings = [f for label, text in result.sources
+                for f in analyze_text(text, source=label)]
+    assert {f["source"] for f in findings} <= labels
+    assert "AWS Access Key ID" in {f["type"] for f in findings}
+    assert "Stripe Live Secret Key" not in {f["type"] for f in findings}
+    # Opting in scans the vendored tree too.
+    vendored = collect_local_sources([str(tmp_path)], include_vendored=True)
+    assert "node_modules/pkg/x.js" in {label for label, _ in vendored.sources}
+
+
+def test_local_scan_limits_binary_and_explicit_file(tmp_path):
+    from jshunter.local_scan import collect_local_sources
+    _write(tmp_path / "a.js", "const a = 1;")
+    _write(tmp_path / "b.js", "const b = 2;")
+    _write(tmp_path / "big.js", "x" * 5000)
+    (tmp_path / "bin.js").write_bytes(b"\x00\x01\x02binary")
+    result = collect_local_sources([str(tmp_path)], max_bytes=1000)
+    assert {label for label, _ in result.sources} == {"a.js", "b.js"}
+    assert result.skipped_oversize == 1 and result.skipped_binary == 1
+    capped = collect_local_sources([str(tmp_path)], max_files=1,
+                                   max_bytes=1000)
+    assert capped.files_scanned == 1 and capped.truncated is True
+    # An explicitly named file is scanned whatever its extension.
+    odd = _write(tmp_path / "creds.txt", 'const a="AKIA' + "FAKE" * 3 + '1234";')
+    explicit = collect_local_sources([str(odd)])
+    assert explicit.files_scanned == 1
+    assert explicit.sources[0][0] == "creds.txt"  # no absolute path leaked
+    try:
+        collect_local_sources([str(tmp_path / "missing")])
+        raise AssertionError("missing path must raise")
+    except ValueError:
+        pass
+
+
+def test_local_scan_source_map_and_symlink_not_followed(tmp_path):
+    import json as _json
+    import os
+    from jshunter.local_scan import collect_local_sources
+    secret = "ghp_" + "FAKE" * 8 + "1234"
+    _write(tmp_path / "app.js.map", _json.dumps({
+        "version": 3, "sources": ["src/config.ts"],
+        "sourcesContent": [f'export const t = "{secret}";'],
+        "mappings": "AAAA"}))
+    outside = tmp_path.parent / (tmp_path.name + "-outside")
+    _write(outside / "evil.js", 'const e="sk_live_' + "FAKE" * 4 + '1234";')
+    try:
+        os.symlink(outside, tmp_path / "linked")
+    except OSError:
+        pass  # platform without symlinks: map assertions still run
+    result = collect_local_sources([str(tmp_path)])
+    labels = [label for label, _ in result.sources]
+    assert labels == ["app.js.map#src/config.ts"]
+    assert result.skipped_symlink >= 1 or not (tmp_path / "linked").exists()
+
+
+def _mint_github_token(prefix="ghp_", payload="FAKE" * 7 + "12"):
+    from jshunter.checksums import github_checksum_suffix
+    return prefix + payload + github_checksum_suffix(payload)
+
+
+def test_github_checksum_valid_invalid_and_not_applicable():
+    from jshunter.checksums import verify_github_token
+    valid = _mint_github_token()
+    assert len(valid) == 40 and verify_github_token(valid) is True
+    # Flip the last checksum character: must stop verifying.
+    flipped = valid[:-1] + ("0" if valid[-1] != "0" else "1")
+    assert verify_github_token(flipped) is False
+    assert verify_github_token("ghp_" + "FAKE" * 9) is False
+    assert verify_github_token(_mint_github_token("ghs_")) is True
+    # Not applicable: other formats / lengths are not guessed at.
+    assert verify_github_token("github_pat_" + "A1" * 30) is None
+    assert verify_github_token("npm_" + "A1" * 18) is None
+    assert verify_github_token("ghp_" + "A1" * 25) is None  # body too long
+
+
+def test_checksum_adjusts_confidence_and_never_leaks():
+    valid = _mint_github_token()
+    invalid = "ghp_" + "FAKE" * 9
+    f_valid = analyze_text(f'const t="{valid}";')[0]
+    assert f_valid["checksum"] == "valid"
+    assert f_valid["confidence"] == "high" and valid not in str(f_valid)
+    f_invalid = analyze_text(f'const t="{invalid}";')[0]
+    assert f_invalid["checksum"] == "invalid"
+    assert f_invalid["confidence"] == "low"  # kept, but downgraded
+    assert f_invalid["severity"] == "critical"
+    assert invalid not in str(f_invalid)
+    # New ghu_/ghs_/ghr_ pattern, checksum-verified the same way.
+    app = _mint_github_token("ghu_")
+    f_app = analyze_text(f'const t="{app}";')[0]
+    assert f_app["type"] == "GitHub App Token"
+    assert f_app["checksum"] == "valid" and app not in str(f_app)
+
+
+def test_baseline_roundtrip_suppression_and_no_secret(tmp_path):
+    from jshunter.baseline import (apply_baseline, load_baseline,
+                                   write_baseline)
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    findings = analyze_text(f'const a="{secret}";', source="src/app.js")
+    assert findings and secret not in str(findings)
+    path = tmp_path / "baseline.json"
+    assert write_baseline(str(path), findings) == 1
+    text = path.read_text(encoding="utf-8")
+    assert secret not in text and "AKIAFA" not in text  # not even redacted
+    entries = load_baseline(str(path))
+    kept, suppressed = apply_baseline(findings, entries)
+    assert kept == [] and suppressed == 1
+    # Same value in another file is a different location: not suppressed.
+    elsewhere = analyze_text(f'const a="{secret}";', source="src/other.js")
+    kept, suppressed = apply_baseline(elsewhere, entries)
+    assert len(kept) == 1 and suppressed == 0
+    # Line shifts do not resurrect a baselined finding.
+    shifted = analyze_text(f'\n\n\nconst a="{secret}";', source="src/app.js")
+    kept, suppressed = apply_baseline(shifted, entries)
+    assert kept == [] and suppressed == 1
+
+
+def test_baseline_rejects_malformed_files(tmp_path):
+    from jshunter.baseline import load_baseline
+    for content in ("not json", '{"version": 99, "entries": []}',
+                    '{"version": 1, "entries": [{"fingerprint": 3}]}'):
+        path = _write(tmp_path / "bad.json", content)
+        try:
+            load_baseline(str(path))
+            raise AssertionError("malformed baseline must raise")
+        except ValueError:
+            pass
+    try:
+        load_baseline(str(tmp_path / "missing.json"))
+        raise AssertionError("missing baseline must raise")
+    except ValueError:
+        pass
+
+
+def _run_cli(argv):
+    import contextlib
+    import io
+    from jshunter.cli import main
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_cli_local_baseline_and_fail_on_flow(tmp_path):
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    root = tmp_path / "proj"
+    _write(root / "src" / "app.js", f'const a="{secret}";')
+    baseline = tmp_path / "baseline.json"
+    # First run: --fail-on critical trips (exit 1), relative path shown.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--fail-on", "critical"])
+    assert code == 1 and "src/app.js" in out and secret not in out
+    # Writing a baseline reports findings but does not trip --fail-on.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--write-baseline", str(baseline),
+                             "--fail-on", "critical"])
+    assert code == 0 and baseline.exists() and secret not in \
+        baseline.read_text(encoding="utf-8")
+    # Later run: suppressed, so --fail-on passes.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--baseline", str(baseline),
+                             "--fail-on", "critical"])
+    assert code == 0 and "Suppressed 1" in out
+    # A new secret elsewhere is not covered by the baseline.
+    _write(root / "src" / "new.js",
+           'const b="sk_live_' + "FAKE" * 4 + '1234";')
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--baseline", str(baseline),
+                             "--fail-on", "critical"])
+    assert code == 1 and "Stripe Live Secret Key" in out
+    # Combining both baseline flags is a usage error.
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--baseline", str(baseline),
+                           "--write-baseline", str(baseline)])
+    assert code == 2
+
+
+def test_fail_on_thresholds():
+    from jshunter.analyzer import findings_at_or_above
+    findings = [{"severity": s}
+                for s in ("critical", "high", "medium", "low", "info")]
+    assert len(findings_at_or_above(findings, "critical")) == 1
+    assert len(findings_at_or_above(findings, "medium")) == 3
+    assert len(findings_at_or_above(findings, "info")) == 5
+    # Demo has critical findings; a clean local dir passes any threshold.
+    code, _, _ = _run_cli(["demo", "--fail-on", "critical"])
+    assert code == 1
+    code, _, _ = _run_cli(["demo"])
+    assert code == 0
+
+
+def test_sarif_structure_levels_and_no_secret(tmp_path):
+    import json as _json
+    from jshunter.report import sarif_report, summarize
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    findings = analyze_text(
+        f'const a="{secret}";fetch("/api/v1/users");', source="src/app.js")
+    document = _json.loads(sarif_report(summarize(findings, "local", 1)))
+    assert document["version"] == "2.1.0"
+    run = document["runs"][0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "JS Secret Hunter"
+    assert driver["version"] == "1.3.0"
+    rule_ids = {rule["id"] for rule in driver["rules"]}
+    assert len(rule_ids) == len(PATTERNS) + 1
+    assert run["results"], "expected SARIF results"
+    for result in run["results"]:
+        assert result["ruleId"] in rule_ids
+        assert result["level"] in ("error", "warning", "note")
+        location = result["locations"][0]["physicalLocation"]
+        assert location["artifactLocation"]["uri"] == "src/app.js"
+        assert location["region"]["startLine"] >= 1
+        assert "snippet" not in location["region"]
+        assert result["partialFingerprints"]["jshunterFingerprint/v1"]
+    levels = {r["ruleId"]: r["level"] for r in run["results"]}
+    assert levels["aws-access-key-id"] == "error"
+    assert levels["internal-api-endpoint"] == "note"
+    assert secret not in _json.dumps(document)
+    # And through the CLI flag.
+    _write(tmp_path / "app.js", f'const a="{secret}";')
+    sarif_path = tmp_path / "out.sarif"
+    code, _, _ = _run_cli(["scan-local", str(tmp_path),
+                           "--sarif", str(sarif_path)])
+    assert code == 0
+    assert secret not in sarif_path.read_text(encoding="utf-8")
