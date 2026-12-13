@@ -1,8 +1,17 @@
-"""Terminal, JSON, SARIF and dark-HTML reporting.
+"""Terminal, JSON, SARIF and interactive dark-HTML reporting.
 
 Findings are always redacted; no report format contains the secret
 itself (SARIF messages carry only the redacted prefix, and no source
-snippet is ever emitted).
+snippet is ever emitted). The HTML report is a single self-contained
+file: inline CSS/JS only, no external resources, with client-side
+filtering by severity and confidence plus text search. Every
+finding-derived value is HTML-escaped, including inside attributes,
+and the filter script reads only ``data-*`` attributes / text
+content - it never injects finding data as markup.
+
+The JSON report carries ``schema_version`` (an integer, currently 1):
+it is bumped only when the JSON shape changes incompatibly, so
+consumers can pin to it instead of guessing from the tool version.
 """
 from __future__ import annotations
 
@@ -18,13 +27,18 @@ from .patterns import PATTERNS
 
 _SEV_COLOR = {"critical": "#f87171", "high": "#fb923c", "medium": "#facc15",
               "low": "#38bdf8", "info": "#94a3b8"}
+JSON_SCHEMA_VERSION = 1
 
 
 def summarize(findings: list[dict], target: str, files_scanned: int,
               suppressed: int = 0, notes: list[str] | None = None,
-              baseline_check: dict | None = None) -> dict:
+              baseline_check: dict | None = None,
+              baseline_expired: list[dict] | None = None,
+              baseline_legacy: int = 0) -> dict:
     value, grade = score(findings)
     summary = {
+        "schema_version": JSON_SCHEMA_VERSION,
+        "tool_version": __version__,
         "target": target,
         "files_scanned": files_scanned,
         "findings": len(findings),
@@ -39,6 +53,12 @@ def summarize(findings: list[dict], target: str, files_scanned: int,
     }
     if baseline_check is not None:
         summary["baseline_check"] = baseline_check
+    if baseline_expired:
+        # Expired allowlist entries suppressed nothing; listed (type,
+        # source, expiry, reason - never a secret) for renewal/pruning.
+        summary["baseline_expired_entries"] = baseline_expired
+    if baseline_legacy:
+        summary["baseline_legacy_entries"] = baseline_legacy
     return summary
 
 
@@ -176,23 +196,77 @@ def sarif_report(summary: dict) -> str:
     return json.dumps(document, indent=2)
 
 
+def _esc(value: object) -> str:
+    """Escape any finding-derived value for HTML text/attributes."""
+    return html.escape(str(value), quote=True)
+
+
 def html_report(summary: dict) -> str:
-    rows = "\n".join(
-        "<tr>"
-        f"<td style='color:{_SEV_COLOR[f['severity']]};font-weight:700'>"
-        f"{html.escape(f['severity'].upper())}</td>"
-        f"<td>{html.escape(f['type'])}</td>"
-        f"<td><code>{html.escape(f['redacted'])}</code></td>"
-        f"<td>{html.escape(f['source'])}:{f['line']}</td>"
-        f"<td>{f['entropy']}</td>"
-        f"<td>{html.escape(f.get('confidence', 'high'))}"
-        f"{', checksum ' + html.escape(f['checksum']) if f.get('checksum') else ''}"
-        f"{' x' + str(f['occurrences']) if f.get('occurrences', 1) > 1 else ''}</td>"
-        f"<td>{html.escape(f['description'])}</td></tr>"
-        for f in summary["results"]) or \
+    """Self-contained interactive HTML report (no external resources).
+
+    Inline CSS/JS only. Filters: severity, confidence, free-text
+    search over type/source/redacted value/description. All values
+    are escaped (attributes included); secrets appear only in their
+    redacted form, exactly as in every other report.
+    """
+    rows = []
+    for f in summary["results"]:
+        severity = str(f.get("severity", "info"))
+        confidence = str(f.get("confidence", "high"))
+        search_text = " ".join(str(f.get(name, "")) for name in
+                               ("type", "source", "redacted",
+                                "description", "severity",
+                                "confidence")).lower()
+        detail = _esc(confidence)
+        if f.get("checksum"):
+            detail += ", checksum " + _esc(f["checksum"])
+        if f.get("context_signal"):
+            detail += ", context " + _esc(f["context_signal"])
+        if f.get("occurrences", 1) > 1:
+            detail += " x" + _esc(f["occurrences"])
+        if f.get("commit"):
+            detail += ", commit " + _esc(f["commit"])
+        rows.append(
+            f'<tr data-severity="{_esc(severity)}" '
+            f'data-confidence="{_esc(confidence)}" '
+            f'data-search="{_esc(search_text)}">'
+            f"<td style='color:{_SEV_COLOR.get(severity, '#e2e8f0')};"
+            f"font-weight:700'>{_esc(severity.upper())}</td>"
+            f"<td>{_esc(f.get('type', ''))}</td>"
+            f"<td><code>{_esc(f.get('redacted', ''))}</code></td>"
+            f"<td>{_esc(f.get('source', ''))}:{_esc(f.get('line', ''))}</td>"
+            f"<td>{_esc(f.get('entropy', ''))}</td>"
+            f"<td>{detail}</td>"
+            f"<td>{_esc(f.get('description', ''))}</td></tr>")
+    body_rows = "\n".join(rows) or \
         "<tr><td colspan='7'>No findings.</td></tr>"
+    notes = summary.get("notes") or []
+    notes_html = ""
+    if notes:
+        items = "".join(f"<li>{_esc(note)}</li>" for note in notes)
+        notes_html = f"<ul class='notes'>{items}</ul>"
+    expired = summary.get("baseline_expired_entries") or []
+    expired_html = ""
+    if expired:
+        items = "".join(
+            "<li>{} in {} - expired {} (reason: {}){}</li>".format(
+                _esc(entry.get("type", "")), _esc(entry.get("source", "")),
+                _esc(entry.get("expires", "")),
+                _esc(entry.get("reason", "")),
+                "; finding resurfaced" if entry.get("matched") else "")
+            for entry in expired)
+        expired_html = ("<h2>Expired baseline entries (no longer "
+                        f"suppressing)</h2><ul class='notes'>{items}</ul>")
+    severity_options = "".join(
+        f'<option value="{name}">{name}</option>'
+        for name in ("critical", "high", "medium", "low", "info"))
+    confidence_options = "".join(
+        f'<option value="{name}">{name}</option>'
+        for name in ("high", "medium", "low"))
+    total = len(summary["results"])
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>JS Secret Hunter report</title>
 <style>
 body{{background:#0f172a;color:#e2e8f0;font-family:system-ui,Arial,sans-serif;margin:2rem}}
@@ -201,16 +275,81 @@ table{{border-collapse:collapse;width:100%}}
 th,td{{border:1px solid #334155;padding:.5rem;text-align:left;vertical-align:top}}
 th{{background:#134e4a}}
 .score{{font-size:1.4rem;font-weight:800}}
+.controls{{display:flex;flex-wrap:wrap;gap:1rem;align-items:end;margin:1rem 0}}
+.controls label{{display:flex;flex-direction:column;gap:.25rem;font-size:.9rem}}
+.controls select,.controls input,.controls button{{background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:.375rem;padding:.45rem .6rem}}
+.controls button{{cursor:pointer}}
+.notes{{color:#cbd5e1}}
+#no-results{{display:none;color:#facc15}}
 </style></head><body>
 <h1>🕵️ JS Secret Hunter</h1>
-<p>Target: <code>{html.escape(summary['target'])}</code> ·
-Files scanned: {summary['files_scanned']} ·
-Findings: {summary['findings']}</p>
-<p class="score">Exposure score {summary['exposure_score']}/100 ·
-Grade {summary['grade']}</p>
-<table><tr><th>Severity</th><th>Type</th><th>Redacted value</th>
-<th>Location</th><th>Entropy</th><th>Confidence</th><th>Why it matters</th></tr>
-{rows}</table>
+<p>Target: <code>{_esc(summary['target'])}</code> ·
+Files scanned: {_esc(summary['files_scanned'])} ·
+Findings: {_esc(summary['findings'])} ·
+Suppressed (baseline): {_esc(summary.get('suppressed', 0))}</p>
+<p class="score">Exposure score {_esc(summary['exposure_score'])}/100 ·
+Grade {_esc(summary['grade'])}</p>
+{notes_html}
+{expired_html}
+<div class="controls">
+<label>Severity
+<select id="filter-severity">
+<option value="">all severities</option>{severity_options}
+</select></label>
+<label>Confidence
+<select id="filter-confidence">
+<option value="">all confidences</option>{confidence_options}
+</select></label>
+<label>Search
+<input id="filter-search" type="search"
+ placeholder="type, file, description..."></label>
+<button id="filter-reset" type="button">Reset filters</button>
+<span id="filter-count" aria-live="polite">Showing {total} of {total}</span>
+</div>
+<table><thead><tr><th>Severity</th><th>Type</th><th>Redacted value</th>
+<th>Location</th><th>Entropy</th><th>Confidence</th>
+<th>Why it matters</th></tr></thead>
+<tbody id="findings-body">
+{body_rows}
+</tbody></table>
+<p id="no-results">No findings match the current filters.</p>
 <p>Values are redacted to a short prefix. Rotate any real secret found and
 move it server-side. Only scan systems you are authorized to test.</p>
+<script>
+(function () {{
+  var severity = document.getElementById("filter-severity");
+  var confidence = document.getElementById("filter-confidence");
+  var search = document.getElementById("filter-search");
+  var reset = document.getElementById("filter-reset");
+  var count = document.getElementById("filter-count");
+  var empty = document.getElementById("no-results");
+  var rows = Array.prototype.slice.call(
+    document.querySelectorAll("#findings-body tr[data-severity]"));
+  function apply() {{
+    var query = search.value.trim().toLowerCase();
+    var shown = 0;
+    rows.forEach(function (row) {{
+      var visible =
+        (!severity.value || row.dataset.severity === severity.value) &&
+        (!confidence.value ||
+          row.dataset.confidence === confidence.value) &&
+        (!query || row.dataset.search.indexOf(query) !== -1);
+      row.style.display = visible ? "" : "none";
+      if (visible) {{ shown += 1; }}
+    }});
+    count.textContent = "Showing " + shown + " of " + rows.length;
+    empty.style.display = shown === 0 && rows.length > 0 ? "block" : "none";
+  }}
+  severity.addEventListener("change", apply);
+  confidence.addEventListener("change", apply);
+  search.addEventListener("input", apply);
+  reset.addEventListener("click", function () {{
+    severity.value = "";
+    confidence.value = "";
+    search.value = "";
+    apply();
+  }});
+  apply();
+}})();
+</script>
 </body></html>"""

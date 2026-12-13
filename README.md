@@ -71,13 +71,25 @@ want to know what their front end is leaking before someone else does.
   not run until that is resolved. Remove the file to uninstall;
   `git commit --no-verify` bypasses it once - it is a safety net, not
   a guarantee.
-- **Baseline / allowlist**: `--write-baseline FILE` records current
-  findings (truncated SHA-256 fingerprint + type/source/line/severity,
-  never the secret, not even redacted); later runs with `--baseline FILE`
-  suppress matches and report a suppressed count. Matching is on
-  fingerprint+type+source, so the same value in another file still
-  surfaces and renaming a file resurfaces its findings, while line shifts
-  do not. Caveat: a hash of a low-entropy password can be brute-forced by
+- **Baseline / allowlist with expiry and reason** (v1.5.0):
+  `--write-baseline FILE --baseline-reason "..." --baseline-expires
+  YYYY-MM-DD` records current findings (truncated SHA-256 fingerprint +
+  type/source/line/severity, never the secret, not even redacted) with
+  the reason and expiry on **every entry**; both flags are mandatory and
+  the expiry may be at most 366 days out, so an allowlist cannot quietly
+  become permanent. Later runs with `--baseline FILE` suppress matches
+  and report a suppressed count. An entry suppresses through its expiry
+  date inclusive (UTC); after that it suppresses nothing, the finding
+  resurfaces, and the expired entry is reported (terminal note, JSON
+  `baseline_expired_entries`, HTML section) for deliberate renewal or
+  pruning - `--check-baseline` fails on the resurfaced finding like any
+  new one. Matching is on fingerprint+type+source, so the same value in
+  another file still surfaces and renaming a file resurfaces its
+  findings, while line shifts do not. **Migration:** legacy v1 baseline
+  files (no reason/expiry) still load and suppress, but are counted and
+  reported as legacy on every run; rewrite once with the flags above to
+  get a v2 file. A v2 entry missing its reason or expiry is rejected.
+  Caveat: a hash of a low-entropy password can be brute-forced by
   anyone who can read the baseline - treat it as sensitive, keep it
   outside the scanned tree (or it gets scanned as JSON), and rotate real
   secrets instead of baselining them where possible.
@@ -97,13 +109,27 @@ want to know what their front end is leaking before someone else does.
   medium = warning, low/info = note), line locations with **no source
   snippet**, redacted messages only, and the finding fingerprint as a
   `partialFingerprints` value for tracking across runs.
-- **Generic high-entropy detection**: quoted, token-shaped strings with
-  high Shannon entropy are flagged even without a vendor format or an
-  obvious variable name, with exclusions for hex hashes, UUIDs, URLs,
-  domains, data URIs, SRI/integrity hashes, file names and placeholders.
-  It is a heuristic - reported at low/medium confidence, never high - and
-  only sees quoted strings, so unquoted or split/concatenated secrets are
-  missed. Generic `api_key`/`secret`/`password` assignments must also pass
+- **Generic high-entropy detection with contextual scoring** (v1.5.0):
+  quoted, token-shaped strings with high Shannon entropy are flagged
+  even without a vendor format or an obvious variable name, with
+  exclusions for hex hashes, UUIDs, URLs, domains, data URIs,
+  SRI/integrity hashes, file names and placeholders. The name the value
+  is assigned to (or the object key / header label right before it - not
+  comments or earlier statements) then adjusts the finding within fixed
+  bounds: a secret-like name (`signingKey`, `access_token`, `x-api-key`,
+  ...) raises it to high severity and medium confidence; an innocent
+  name (`contentHash`, `checksum`, `uuid`, `exampleToken`, `testFixture`,
+  `publicKey`, ...) lowers it to low severity and low confidence but
+  still reports it - downgraded, never suppressed, and the innocent
+  signal wins when both appear (`passwordHash`). Names are split into
+  words first, so `latestValue` does not trip "test" and `monkey` does
+  not trip "key". The only context that still excludes outright is
+  integrity/etag (public by design). Every entropy finding carries a
+  `context_signal` field (`secret-name` / `innocent-name` / `neutral`).
+  It remains a heuristic - confidence is capped at medium, never high -
+  and only sees quoted strings, so unquoted or split/concatenated
+  secrets are missed; a misleading variable name will mislead the
+  scoring in the direction it suggests. Generic `api_key`/`secret`/`password` assignments must also pass
   an entropy check and a placeholder denylist. The detector's threshold
   is tunable with `--entropy-threshold BITS` (v1.4.0; 3.0-6.0
   bits/char, default 4.5, or 4.3 for strings of 40+ chars; a supplied
@@ -133,8 +159,27 @@ want to know what their front end is leaking before someone else does.
   needs cleaning.
 - **Redacted by design**: reports show only a short prefix and length, never
   the full secret.
-- **Exposure score 0-100 with grade A-F**, terminal summary, JSON, SARIF
-  and a dark HTML report.
+- **TOML config file** (`--config FILE`, v1.5.0): common options
+  (`fail_on`, `entropy_threshold`, `max_files`, `max_bytes`,
+  `max_commits`, `max_patch_bytes`, `include_vendored`, `source_maps`,
+  report paths, `baseline`/`check_baseline`) under one `[jshunter]`
+  table - see `examples/jshunter.toml`. Strictly validated: unknown
+  keys/tables, wrong types, out-of-range values and keys that do not
+  apply to the command are all errors, never silently ignored.
+  Command-line flags override the config, which overrides the defaults.
+  The file is only loaded when explicitly named - never auto-discovered,
+  so a config inside a scanned repo cannot change the scan - and the
+  target, `--i-am-authorized`, `--write-baseline` (with its
+  reason/expiry) and `install-hook` are deliberately not configurable.
+  Needs Python 3.11+ (standard-library `tomllib`); everything else still
+  runs on 3.10.
+- **Exposure score 0-100 with grade A-F**, terminal summary, JSON
+  (with a `schema_version` field, currently `1`, bumped only on
+  incompatible shape changes, plus `tool_version`), SARIF and a dark
+  **interactive HTML report**: one self-contained file with inline
+  CSS/JS and no external resources, filterable by severity and
+  confidence with free-text search. All values are HTML-escaped and
+  secrets appear only redacted, as in every other format.
 - **Zero dependencies**: Python 3.10+ standard library only.
 
 ## Quick start
@@ -153,8 +198,11 @@ python -m jshunter scan https://example.com --i-am-authorized \
 # Scan a local build directory (no network), SARIF out, fail CI on high+
 python -m jshunter scan-local ./dist --sarif results.sarif --fail-on high
 
-# Baseline known findings once, then suppress them on later runs
-python -m jshunter scan-local ./dist --write-baseline baseline.json
+# Baseline known findings once (reason + expiry are mandatory), then
+# suppress them on later runs until the entries expire
+python -m jshunter scan-local ./dist --write-baseline baseline.json \
+    --baseline-reason "known test fixtures, ticket SEC-123" \
+    --baseline-expires 2027-06-30
 python -m jshunter scan-local ./dist --baseline baseline.json --fail-on high
 
 # CI: fail only on findings that are new relative to the baseline
@@ -169,6 +217,9 @@ python -m jshunter install-hook .
 
 # Tune the generic entropy detector (default 4.5 / 4.3 bits per char)
 python -m jshunter scan-local ./dist --entropy-threshold 4.2
+
+# Common options from a TOML config file (CLI flags still win)
+python -m jshunter scan-local ./dist --config examples/jshunter.toml
 
 # List the pattern library
 python -m jshunter list
@@ -239,7 +290,7 @@ is not a real credential.
 | Generic Password Assignment | medium | Hard-coded password assignment. |
 | Bearer Token Assignment | high | Hard-coded bearer token. |
 | Internal API Endpoint | info | Internal/API endpoint path worth mapping for authorization tests. |
-| Generic High-Entropy String | medium/high | Heuristic entropy detector (not a regex pattern); low/medium confidence, verify manually. |
+| Generic High-Entropy String | low/medium/high | Heuristic entropy detector (not a regex pattern) with contextual scoring by assigned name; low/medium confidence (never high), verify manually. |
 
 ## Ethics and authorized use
 
@@ -258,6 +309,9 @@ authorization. All demo values are obviously fake.
   suppression, `--fail-on` CI gate, SARIF output (v1.3.0)
 - [x] Local git history scan, explicit pre-commit hook install,
   `--entropy-threshold`, `--check-baseline` CI mode (v1.4.0)
+- [x] Contextual entropy scoring, baseline expiry + mandatory reason
+  (v2 format, v1 still readable), TOML config file, JSON
+  `schema_version`, interactive standalone HTML report (v1.5.0)
 - [ ] Webpack chunk discovery beyond the landing page
 - [ ] Verified-live checks for selected key types (opt-in)
 - [ ] Arabic report template

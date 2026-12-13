@@ -4,10 +4,13 @@
 ``scan-git-history`` added lines in a local repository's commits,
 ``scan-staged`` the staged content of a local repository (what the
 pre-commit hook runs), ``install-hook`` to explicitly install that
-hook, or run the offline ``demo``. Exit codes: 0 = ran (and, with
-``--fail-on``/``--check-baseline``, no failing finding), 1 =
-fetch/report-write failure or a CI gate tripped, 2 =
-usage/authorization/baseline/repository error.
+hook, or run the offline ``demo``. Scan commands accept an explicit
+``--config FILE`` TOML file for common options (never auto-discovered;
+command-line flags override it). Writing a baseline requires
+``--baseline-reason`` and ``--baseline-expires``. Exit codes: 0 = ran
+(and, with ``--fail-on``/``--check-baseline``, no failing finding),
+1 = fetch/report-write failure or a CI gate tripped, 2 =
+usage/authorization/baseline/config/repository error.
 """
 from __future__ import annotations
 
@@ -17,9 +20,10 @@ import sys
 from .analyzer import (ENTROPY_THRESHOLD_MAX, ENTROPY_THRESHOLD_MIN,
                        SEVERITY_ORDER, analyze_text, dedupe_findings,
                        findings_at_or_above)
-from .baseline import (apply_baseline, compare_baseline, load_baseline,
-                       write_baseline)
+from .baseline import (compare_baseline, load_baseline, validate_expiry,
+                       validate_reason, write_baseline)
 from .checksums import github_checksum_suffix
+from .config import check_config_applies, load_config
 from .fetcher import fetch_js_sources
 from .git_scan import (DEFAULT_MAX_COMMITS, DEFAULT_MAX_PATCH_BYTES,
                        configured_hooks_path, install_hook,
@@ -88,17 +92,42 @@ def _add_entropy_arg(parser: argparse.ArgumentParser) -> None:
              "secrets. Vendor patterns are unaffected")
 
 
+def _add_config_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--config", metavar="FILE",
+        help="TOML config file with common options under a [jshunter] "
+             "table (strictly validated; only loaded when named here, "
+             "never auto-discovered; command-line flags override it; "
+             "requires Python 3.11+)")
+
+
 def _add_report_args(parser: argparse.ArgumentParser) -> None:
+    _add_config_arg(parser)
     parser.add_argument("--json", metavar="FILE", help="write JSON report")
-    parser.add_argument("--html", metavar="FILE", help="write HTML report")
+    parser.add_argument("--html", metavar="FILE",
+                        help="write interactive HTML report (standalone, "
+                             "no external resources)")
     parser.add_argument("--sarif", metavar="FILE",
                         help="write SARIF 2.1.0 report (CI/code scanning)")
     parser.add_argument("--baseline", metavar="FILE",
-                        help="suppress findings recorded in this baseline")
+                        help="suppress findings recorded in this baseline "
+                             "(expired entries suppress nothing and are "
+                             "reported)")
     parser.add_argument("--write-baseline", metavar="FILE",
                         help="write current findings to a baseline file "
                              "for later suppression (findings are still "
-                             "reported; --fail-on is not triggered)")
+                             "reported; --fail-on is not triggered; "
+                             "requires --baseline-reason and "
+                             "--baseline-expires)")
+    parser.add_argument("--baseline-reason", metavar="TEXT",
+                        help="why the baselined findings are accepted; "
+                             "recorded on every entry (required with "
+                             "--write-baseline)")
+    parser.add_argument("--baseline-expires", metavar="YYYY-MM-DD",
+                        help="date the baseline entries stop suppressing "
+                             "(required with --write-baseline; at most "
+                             "366 days out, valid through that date "
+                             "inclusive, UTC)")
     parser.add_argument("--check-baseline", metavar="FILE",
                         help="CI mode: suppress findings in this baseline "
                              "and exit 1 only if NEW findings remain "
@@ -160,6 +189,8 @@ def _prepare(findings: list[dict], target: str, files_scanned: int,
     notes = list(notes or [])
     suppressed = 0
     baseline_check = None
+    baseline_expired: list[dict] = []
+    baseline_legacy = 0
     chosen = [name for name in ("baseline", "write_baseline",
                                 "check_baseline")
               if getattr(args, name, None)]
@@ -168,42 +199,78 @@ def _prepare(findings: list[dict], target: str, files_scanned: int,
               "cannot be combined; write a fresh baseline, then suppress "
               "or check with it on later runs.", file=sys.stderr)
         return None, 2
+
+    def report_baseline_state(comparison: dict) -> None:
+        """Surface expired/legacy entries in notes + summary fields."""
+        nonlocal baseline_expired, baseline_legacy
+        baseline_expired = comparison["expired_entries"]
+        baseline_legacy = comparison["legacy_count"]
+        if baseline_expired:
+            shown = "; ".join(
+                f"{entry['type']} in {entry['source']} "
+                f"(expired {entry['expires']})"
+                for entry in baseline_expired[:10])
+            if len(baseline_expired) > 10:
+                shown += f"; and {len(baseline_expired) - 10} more"
+            notes.append(
+                f"Baseline: {len(baseline_expired)} expired "
+                "entr" + ("y" if len(baseline_expired) == 1 else "ies")
+                + " no longer suppress findings "
+                f"({comparison['expired_matched_count']} matched "
+                f"current findings and resurfaced): {shown}. Renew "
+                "deliberately or prune them.")
+        if baseline_legacy:
+            notes.append(
+                f"Baseline: {baseline_legacy} legacy v1 "
+                "entr" + ("y" if baseline_legacy == 1 else "ies")
+                + " without reason/expiry still suppress; migrate by "
+                "rewriting with --write-baseline --baseline-reason "
+                "\"...\" --baseline-expires YYYY-MM-DD")
+
     if getattr(args, "write_baseline", None):
         try:
-            count = write_baseline(args.write_baseline, findings)
+            count = write_baseline(
+                args.write_baseline, findings,
+                reason=args.baseline_reason,
+                expires=args.baseline_expires)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return None, 2
         except OSError as exc:
             print(f"Error: could not write baseline: {exc}", file=sys.stderr)
             return None, 1
         notes.append(f"Baseline written to {args.write_baseline} "
-                     f"({count} entries; no secrets stored)")
-    elif getattr(args, "check_baseline", None):
+                     f"({count} entries; no secrets stored; expires "
+                     f"{args.baseline_expires})")
+    elif getattr(args, "check_baseline", None) \
+            or getattr(args, "baseline", None):
+        path = args.check_baseline or args.baseline
         try:
-            entries = load_baseline(args.check_baseline)
+            entries = load_baseline(path)
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return None, 2
         comparison = compare_baseline(findings, entries)
         findings = comparison["new"]
         suppressed = comparison["suppressed_count"]
-        baseline_check = {key: comparison[key] for key in
-                          ("new_count", "suppressed_count", "stale_count",
-                           "baseline_entries")}
-        notes.append(
-            f"Baseline check: {baseline_check['new_count']} new, "
-            f"{suppressed} known (suppressed), "
-            f"{baseline_check['stale_count']} stale baseline "
-            "entr" + ("y" if baseline_check["stale_count"] == 1
-                      else "ies"))
-    elif getattr(args, "baseline", None):
-        try:
-            entries = load_baseline(args.baseline)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return None, 2
-        findings, suppressed = apply_baseline(findings, entries)
+        if getattr(args, "check_baseline", None):
+            baseline_check = {key: comparison[key] for key in
+                              ("new_count", "suppressed_count",
+                               "stale_count", "baseline_entries",
+                               "expired_count", "expired_matched_count",
+                               "legacy_count")}
+            notes.append(
+                f"Baseline check: {baseline_check['new_count']} new, "
+                f"{suppressed} known (suppressed), "
+                f"{baseline_check['stale_count']} stale baseline "
+                "entr" + ("y" if baseline_check["stale_count"] == 1
+                          else "ies"))
+        report_baseline_state(comparison)
     summary = summarize(findings, target, files_scanned,
                         suppressed=suppressed, notes=notes,
-                        baseline_check=baseline_check)
+                        baseline_check=baseline_check,
+                        baseline_expired=baseline_expired,
+                        baseline_legacy=baseline_legacy)
     return summary, 0
 
 
@@ -218,9 +285,12 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("url")
     scan.add_argument("--i-am-authorized", action="store_true",
                       help="confirm you own or may test this target")
-    scan.add_argument("--max-files", type=int, default=50)
-    scan.add_argument("--no-source-maps", action="store_true",
-                      help="do not follow same-origin source maps")
+    scan.add_argument("--max-files", type=int, default=None,
+                      help="max JS files to fetch (default 50)")
+    scan.add_argument("--source-maps", action=argparse.BooleanOptionalAction,
+                      default=None, dest="source_maps",
+                      help="follow same-origin source maps (default); "
+                           "--no-source-maps disables")
     _add_report_args(scan)
 
     local = sub.add_parser(
@@ -230,13 +300,17 @@ def main(argv: list[str] | None = None) -> int:
                        help="file(s) or directory(ies) to scan; directories "
                             "are walked for JS/TS/JSON/HTML/.map files, "
                             "skipping node_modules/.git/hidden dirs")
-    local.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES,
+    local.add_argument("--max-files", type=int, default=None,
                        help=f"max files to read (default {DEFAULT_MAX_FILES})")
-    local.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
+    local.add_argument("--max-bytes", type=int, default=None,
                        help="max bytes per file "
                             f"(default {DEFAULT_MAX_BYTES})")
-    local.add_argument("--include-vendored", action="store_true",
-                       help="also scan node_modules/.git/hidden directories")
+    local.add_argument("--include-vendored",
+                       action=argparse.BooleanOptionalAction,
+                       default=None,
+                       help="also scan node_modules/.git/hidden "
+                            "directories (--no-include-vendored "
+                            "overrides a config file)")
     _add_report_args(local)
 
     history = sub.add_parser(
@@ -245,12 +319,10 @@ def main(argv: list[str] | None = None) -> int:
              "patches (no network)")
     history.add_argument("path", nargs="?", default=".",
                          help="repository directory (default: .)")
-    history.add_argument("--max-commits", type=int,
-                         default=DEFAULT_MAX_COMMITS,
+    history.add_argument("--max-commits", type=int, default=None,
                          help="max commits to scan, newest first "
                               f"(default {DEFAULT_MAX_COMMITS}, max 5000)")
-    history.add_argument("--max-patch-bytes", type=int,
-                         default=DEFAULT_MAX_PATCH_BYTES,
+    history.add_argument("--max-patch-bytes", type=int, default=None,
                          help="max patch bytes per commit; larger "
                               "patches are truncated and reported "
                               f"(default {DEFAULT_MAX_PATCH_BYTES})")
@@ -264,10 +336,10 @@ def main(argv: list[str] | None = None) -> int:
              "this is what the pre-commit hook runs")
     staged.add_argument("path", nargs="?", default=".",
                         help="repository directory (default: .)")
-    staged.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES,
+    staged.add_argument("--max-files", type=int, default=None,
                         help=f"max staged files to read "
                              f"(default {DEFAULT_MAX_FILES})")
-    staged.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
+    staged.add_argument("--max-bytes", type=int, default=None,
                         help="max bytes per staged file "
                              f"(default {DEFAULT_MAX_BYTES})")
     staged.add_argument("--fail-on", choices=list(SEVERITY_ORDER),
@@ -275,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="exit 1 if any staged finding is at this "
                              "severity or higher")
     _add_entropy_arg(staged)
+    _add_config_arg(staged)
 
     hook = sub.add_parser(
         "install-hook",
@@ -303,12 +376,69 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    # Resolve --config + defaults before doing any work (in
+    # particular before fetching anything): CLI flag > config file >
+    # built-in default. Options left as None by argparse were not
+    # given on the command line.
+    canonical = {"local": "scan-local",
+                 "git-history": "scan-git-history"}.get(
+                     args.command, args.command)
+    if canonical in ("scan", "scan-local", "scan-git-history",
+                     "scan-staged", "demo"):
+        config: dict = {}
+        if getattr(args, "config", None):
+            try:
+                config = load_config(args.config)
+                check_config_applies(config, canonical, args.config)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        for key, value in config.items():
+            if getattr(args, key, None) is None:
+                setattr(args, key, value)
+        defaults = {
+            "max_files": 50 if canonical == "scan" else DEFAULT_MAX_FILES,
+            "max_bytes": DEFAULT_MAX_BYTES,
+            "max_commits": DEFAULT_MAX_COMMITS,
+            "max_patch_bytes": DEFAULT_MAX_PATCH_BYTES,
+            "include_vendored": False,
+            "source_maps": True,
+        }
+        for key, value in defaults.items():
+            if hasattr(args, key) and getattr(args, key) is None:
+                setattr(args, key, value)
+        # Baseline writing is deliberate: reason + expiry are required
+        # on the command line (never from config), validated up front.
+        if getattr(args, "write_baseline", None):
+            if not getattr(args, "baseline_reason", None) \
+                    or not getattr(args, "baseline_expires", None):
+                print("Error: --write-baseline requires "
+                      "--baseline-reason \"why these findings are "
+                      "accepted\" and --baseline-expires YYYY-MM-DD "
+                      "(entries stop suppressing after that date).",
+                      file=sys.stderr)
+                return 2
+            try:
+                args.baseline_reason = validate_reason(
+                    args.baseline_reason)
+                args.baseline_expires = validate_expiry(
+                    args.baseline_expires)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        elif getattr(args, "baseline_reason", None) \
+                or getattr(args, "baseline_expires", None):
+            print("Error: --baseline-reason/--baseline-expires only "
+                  "apply together with --write-baseline.",
+                  file=sys.stderr)
+            return 2
+
     if args.command == "list":
         for pattern in PATTERNS:
             print(f"[{pattern.severity:8}] {pattern.name} - {pattern.description}")
-        print("[medium  ] Generic High-Entropy String - heuristic detector "
-              "(quoted strings, hash/UUID/URL exclusions, low/medium "
-              "confidence)")
+        print("[low-high] Generic High-Entropy String - heuristic detector "
+              "(quoted strings, hash/UUID/URL exclusions, contextual "
+              "scoring by assigned name, low/medium confidence)")
         print(f"\n{len(PATTERNS)} patterns + 1 entropy detector")
         return 0
 
@@ -408,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         sources = fetch_js_sources(args.url, max_files=args.max_files,
-                                   include_source_maps=not args.no_source_maps)
+                                   include_source_maps=args.source_maps)
     except Exception as exc:
         print(f"Error: could not fetch {args.url}: {exc}", file=sys.stderr)
         return 1

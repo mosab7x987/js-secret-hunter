@@ -1,0 +1,20 @@
+# Example js-secret-hunter config file.
+# Use it explicitly - it is never auto-discovered:
+#   python -m jshunter scan-local ./dist --config examples/jshunter.toml
+# Command-line flags override these values. Unknown keys, wrong
+# types and out-of-range values are errors. Requires Python 3.11+.
+[jshunter]
+fail_on = "high"
+entropy_threshold = 4.2
+
+# More keys (uncomment as needed; each applies only to the commands
+# that support it, and an inapplicable key is an error):
+# max_files = 200          # scan / scan-local / scan-staged
+# max_bytes = 2000000      # scan-local / scan-staged
+# max_commits = 200        # scan-git-history
+# max_patch_bytes = 1000000
+# include_vendored = false # scan-local
+# source_maps = true       # scan
+# json = "report.json"     # report paths: json / html / sarif
+# baseline = "baseline.json"
+# check_baseline = "baseline.json"

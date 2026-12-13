@@ -267,9 +267,24 @@ def _write(path, text):
     return path
 
 
-def test_version_is_1_4_0():
+def _future_date(days=90):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc).date()
+            + timedelta(days=days)).isoformat()
+
+
+_BASELINE_REASON = "accepted fake fixture for tests"
+
+
+def _write_baseline_args(path):
+    return ["--write-baseline", str(path),
+            "--baseline-reason", _BASELINE_REASON,
+            "--baseline-expires", _future_date()]
+
+
+def test_version_is_1_5_0():
     import jshunter
-    assert jshunter.__version__ == "1.4.0"
+    assert jshunter.__version__ == "1.5.0"
 
 
 def test_local_scan_tree_relative_paths_and_pruning(tmp_path):
@@ -387,7 +402,9 @@ def test_baseline_roundtrip_suppression_and_no_secret(tmp_path):
     findings = analyze_text(f'const a="{secret}";', source="src/app.js")
     assert findings and secret not in str(findings)
     path = tmp_path / "baseline.json"
-    assert write_baseline(str(path), findings) == 1
+    assert write_baseline(str(path), findings,
+                          reason=_BASELINE_REASON,
+                          expires=_future_date()) == 1
     text = path.read_text(encoding="utf-8")
     assert secret not in text and "AKIAFA" not in text  # not even redacted
     entries = load_baseline(str(path))
@@ -440,9 +457,9 @@ def test_cli_local_baseline_and_fail_on_flow(tmp_path):
                              "--fail-on", "critical"])
     assert code == 1 and "src/app.js" in out and secret not in out
     # Writing a baseline reports findings but does not trip --fail-on.
-    code, out, _ = _run_cli(["scan-local", str(root),
-                             "--write-baseline", str(baseline),
-                             "--fail-on", "critical"])
+    code, out, _ = _run_cli(["scan-local", str(root)]
+                            + _write_baseline_args(baseline)
+                            + ["--fail-on", "critical"])
     assert code == 0 and baseline.exists() and secret not in \
         baseline.read_text(encoding="utf-8")
     # Later run: suppressed, so --fail-on passes.
@@ -459,8 +476,8 @@ def test_cli_local_baseline_and_fail_on_flow(tmp_path):
     assert code == 1 and "Stripe Live Secret Key" in out
     # Combining both baseline flags is a usage error.
     code, _, _ = _run_cli(["scan-local", str(root),
-                           "--baseline", str(baseline),
-                           "--write-baseline", str(baseline)])
+                           "--baseline", str(baseline)]
+                          + _write_baseline_args(baseline))
     assert code == 2
 
 
@@ -489,7 +506,7 @@ def test_sarif_structure_levels_and_no_secret(tmp_path):
     run = document["runs"][0]
     driver = run["tool"]["driver"]
     assert driver["name"] == "JS Secret Hunter"
-    assert driver["version"] == "1.4.0"
+    assert driver["version"] == "1.5.0"
     rule_ids = {rule["id"] for rule in driver["rules"]}
     assert len(rule_ids) == len(PATTERNS) + 1
     assert run["results"], "expected SARIF results"
@@ -568,8 +585,8 @@ def test_git_history_finds_added_secret_with_commit_and_path(tmp_path):
     assert f"commit {introducing}" in out and secret not in out
     # Baseline written from history suppresses the same finding later.
     baseline = tmp_path / "history-baseline.json"
-    code, _, _ = _run_cli(["scan-git-history", str(repo),
-                           "--write-baseline", str(baseline)])
+    code, _, _ = _run_cli(["scan-git-history", str(repo)]
+                          + _write_baseline_args(baseline))
     assert code == 0 and secret not in baseline.read_text(encoding="utf-8")
     code, out, _ = _run_cli(["scan-git-history", str(repo),
                              "--check-baseline", str(baseline)])
@@ -779,8 +796,8 @@ def test_check_baseline_ci_mode(tmp_path):
     secret = "AKIA" + "FAKE" * 3 + "1234"
     _write(root / "src" / "app.js", f'const a = "{secret}";')
     baseline = tmp_path / "baseline.json"
-    code, _, _ = _run_cli(["scan-local", str(root),
-                           "--write-baseline", str(baseline)])
+    code, _, _ = _run_cli(["scan-local", str(root)]
+                          + _write_baseline_args(baseline))
     assert code == 0
     # Nothing new: CI check passes and summarises.
     code, out, _ = _run_cli(["scan-local", str(root),
@@ -817,3 +834,406 @@ def test_check_baseline_ci_mode(tmp_path):
                            str(tmp_path / "missing.json")])
     assert code == 2
     assert secret not in baseline.read_text(encoding="utf-8")
+
+
+# --- v1.5.0 -------------------------------------------------------------
+
+_ENTROPY_WEAK = "xK9mQ2vR7zL4pW8nB3jH6tY1"        # 24 chars, entropy ~4.58
+_ENTROPY_STRONG = "xK9mQ2vR7zL4pW8nB3jH6tY1sD5fG0aZ"  # 32 chars, entropy 5.0
+
+
+def _entropy_finding(text):
+    found = [f for f in analyze_text(text)
+             if f["type"] == "Generic High-Entropy String"]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def test_entropy_context_secret_name_raises_confidence():
+    neutral = _entropy_finding(f'const value = "{_ENTROPY_WEAK}";')
+    assert (neutral["severity"], neutral["confidence"],
+            neutral["context_signal"]) == ("medium", "low", "neutral")
+    # Secret-like names raise severity and confidence one step...
+    for text in (f'const signingKey = "{_ENTROPY_WEAK}";',
+                 f'const accessToken = "{_ENTROPY_WEAK}";',
+                 f'const cfg = {{"access_token": "{_ENTROPY_WEAK}"}};',
+                 f'setHeader("x-api-key", "{_ENTROPY_WEAK}");',
+                 f'const encryption_key = "{_ENTROPY_WEAK}";'):
+        finding = _entropy_finding(text)
+        assert (finding["severity"], finding["confidence"],
+                finding["context_signal"]) == \
+            ("high", "medium", "secret-name"), text
+        assert _ENTROPY_WEAK not in str(finding)
+    # ...but confidence is capped at medium even for a strong value:
+    # no vendor format behind it, so never "high" confidence.
+    strong = _entropy_finding(f'const sessionToken = "{_ENTROPY_STRONG}";')
+    assert (strong["severity"], strong["confidence"]) == ("high", "medium")
+
+
+def test_entropy_context_innocent_name_lowers_not_suppresses():
+    # Innocent names downgrade a strong value to low/low but the
+    # finding is still reported (never silently suppressed), and the
+    # innocent signal wins over a secret word in the same name.
+    for name in ("contentHash", "checksumValue", "uuidValue",
+                 "exampleToken", "testFixture", "publicKey",
+                 "passwordHash", "buildRevision", "sampleData"):
+        finding = _entropy_finding(f'const {name} = "{_ENTROPY_STRONG}";')
+        assert (finding["severity"], finding["confidence"],
+                finding["context_signal"]) == \
+            ("low", "low", "innocent-name"), name
+        assert _ENTROPY_STRONG not in str(finding)
+    # Integrity/etag contexts are public by design: excluded outright.
+    for name in ("integrity", "etagValue"):
+        assert "Generic High-Entropy String" not in types(
+            f'const {name} = "{_ENTROPY_STRONG}";'), name
+
+
+def test_entropy_context_false_positive_guards():
+    from jshunter.analyzer import entropy_context_signal
+    # Substrings do not count: word-boundary splitting only.
+    assert entropy_context_signal("const latestValue = ") == "neutral"
+    assert entropy_context_signal("const monkeyBusiness = ") == "neutral"
+    assert entropy_context_signal("const contestEntry = ") == "neutral"
+    # Earlier statements and comments do not leak into the signal.
+    text = (f'const apiToken = compute();\n'
+            f'const value = "{_ENTROPY_WEAK}";')
+    assert _entropy_finding(text)["context_signal"] == "neutral"
+    text = f'// the secret token goes here\nconst value = "{_ENTROPY_WEAK}";'
+    assert _entropy_finding(text)["context_signal"] == "neutral"
+    # A hash-named value in one statement does not downgrade the next.
+    text = (f'const fileHash = "{_ENTROPY_STRONG}";\n'
+            f'const signingKey = "{_ENTROPY_WEAK}";')
+    signals = {f["context_signal"] for f in analyze_text(text)
+               if f["type"] == "Generic High-Entropy String"}
+    assert signals == {"innocent-name", "secret-name"}
+
+
+def test_baseline_v2_reason_expiry_recorded_and_required(tmp_path):
+    import json as _json
+    from jshunter.baseline import load_baseline, write_baseline
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    findings = analyze_text(f'const a="{secret}";', source="src/app.js")
+    path = tmp_path / "baseline.json"
+    expires = _future_date(30)
+    assert write_baseline(str(path), findings, reason=_BASELINE_REASON,
+                          expires=expires) == 1
+    document = _json.loads(path.read_text(encoding="utf-8"))
+    assert document["version"] == 2
+    entry = document["entries"][0]
+    assert entry["reason"] == _BASELINE_REASON
+    assert entry["expires"] == expires
+    assert secret not in path.read_text(encoding="utf-8")
+    assert load_baseline(str(path))[0]["reason"] == _BASELINE_REASON
+    # Reason and expiry are mandatory and bounded at write time.
+    for kwargs in ({"reason": "", "expires": expires},
+                   {"reason": "   ", "expires": expires},
+                   {"reason": "x" * 501, "expires": expires},
+                   {"reason": "two\nlines", "expires": expires},
+                   {"reason": _BASELINE_REASON, "expires": "2020-01-01"},
+                   {"reason": _BASELINE_REASON,
+                    "expires": _future_date(400)},
+                   {"reason": _BASELINE_REASON, "expires": "30/01/2027"},
+                   {"reason": _BASELINE_REASON, "expires": "2027-02-30"}):
+        try:
+            write_baseline(str(tmp_path / "bad.json"), findings, **kwargs)
+            raise AssertionError(f"must reject {kwargs}")
+        except ValueError:
+            pass
+    # CLI: writing without reason/expiry is a usage error, and the
+    # flags without --write-baseline are too.
+    root = tmp_path / "proj"
+    _write(root / "app.js", f'const a="{secret}";')
+    code, _, err = _run_cli(["scan-local", str(root),
+                             "--write-baseline", str(path)])
+    assert code == 2 and "--baseline-reason" in err
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--baseline-reason", "orphan"])
+    assert code == 2
+
+
+def test_baseline_expired_entry_resurfaces_and_is_reported(tmp_path):
+    import json as _json
+    from jshunter.baseline import (apply_baseline, compare_baseline,
+                                   load_baseline, write_baseline)
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    findings = analyze_text(f'const a="{secret}";', source="src/app.js")
+    path = tmp_path / "baseline.json"
+    write_baseline(str(path), findings, reason=_BASELINE_REASON,
+                   expires="2026-01-10", today="2026-01-01")
+    entries = load_baseline(str(path))
+    # Valid through the expiry date inclusive, expired the day after.
+    kept, suppressed = apply_baseline(findings, entries,
+                                      today="2026-01-10")
+    assert kept == [] and suppressed == 1
+    kept, suppressed = apply_baseline(findings, entries,
+                                      today="2026-01-11")
+    assert len(kept) == 1 and suppressed == 0
+    comparison = compare_baseline(findings, entries, today="2026-01-11")
+    assert comparison["expired_count"] == 1
+    assert comparison["expired_matched_count"] == 1
+    assert comparison["legacy_count"] == 0
+    assert comparison["expired_entries"][0]["expires"] == "2026-01-10"
+    assert comparison["expired_entries"][0]["reason"] == _BASELINE_REASON
+    assert secret not in str(comparison)
+    # Through the CLI with a really-expired entry: the finding
+    # resurfaces, --fail-on trips, and the expiry is reported in the
+    # terminal notes and the JSON report.
+    root = tmp_path / "proj"
+    _write(root / "src" / "app.js", f'const a="{secret}";')
+    expired_path = tmp_path / "expired.json"
+    write_baseline(str(expired_path), findings, reason=_BASELINE_REASON,
+                   expires=_future_date(-1), today=_future_date(-30))
+    report = tmp_path / "report.json"
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--baseline", str(expired_path),
+                             "--fail-on", "critical",
+                             "--json", str(report)])
+    assert code == 1 and "AWS Access Key ID" in out
+    assert "expired" in out and "no longer suppress" in out
+    assert secret not in out
+    document = _json.loads(report.read_text(encoding="utf-8"))
+    assert document["baseline_expired_entries"][0]["matched"] is True
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--check-baseline", str(expired_path)])
+    assert code == 1 and "1 new" in out and "expired" in out
+
+
+def test_baseline_legacy_v1_still_suppresses_and_is_reported(tmp_path):
+    import json as _json
+    from jshunter.baseline import (apply_baseline, compare_baseline,
+                                   load_baseline)
+    secret = "AKIA" + "FAKE" * 3 + "1234"
+    findings = analyze_text(f'const a="{secret}";', source="src/app.js")
+    finding = findings[0]
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(_json.dumps({
+        "version": 1, "tool": "js-secret-hunter",
+        "entries": [{name: finding[name] for name in
+                     ("fingerprint", "type", "source", "line",
+                      "severity")}]}), encoding="utf-8")
+    entries = load_baseline(str(legacy))
+    assert entries[0]["legacy"] is True
+    kept, suppressed = apply_baseline(findings, entries)
+    assert kept == [] and suppressed == 1
+    comparison = compare_baseline(findings, entries)
+    assert comparison["legacy_count"] == 1
+    assert comparison["expired_count"] == 0
+    # CLI: still suppresses (backward compatible) but says so, with
+    # the migration path, in terminal and JSON.
+    root = tmp_path / "proj"
+    _write(root / "src" / "app.js", f'const a="{secret}";')
+    report = tmp_path / "report.json"
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--baseline", str(legacy),
+                             "--fail-on", "critical",
+                             "--json", str(report)])
+    assert code == 0 and "Suppressed 1" in out
+    assert "legacy v1" in out and "migrate" in out
+    document = _json.loads(report.read_text(encoding="utf-8"))
+    assert document["baseline_legacy_entries"] == 1
+
+
+def test_baseline_v2_rejects_incomplete_or_duplicate_entries(tmp_path):
+    import json as _json
+    from jshunter.baseline import load_baseline
+    good = {"fingerprint": "0123456789abcdef", "type": "X",
+            "source": "a.js", "line": 1, "severity": "high",
+            "reason": "accepted", "expires": _future_date(30)}
+    variants = [
+        {k: v for k, v in good.items() if k != "reason"},
+        {k: v for k, v in good.items() if k != "expires"},
+        {**good, "reason": "  "},
+        {**good, "expires": "tomorrow"},
+        {**good, "expires": "2027-02-30"},
+        {**good, "surprise": True},
+        {**good, "fingerprint": "not-hex"},
+        {**good, "severity": "severe"},
+    ]
+    for entry in variants:
+        path = _write(tmp_path / "bad.json", _json.dumps(
+            {"version": 2, "entries": [entry]}))
+        try:
+            load_baseline(str(path))
+            raise AssertionError(f"must reject {entry}")
+        except ValueError:
+            pass
+    path = _write(tmp_path / "dup.json", _json.dumps(
+        {"version": 2, "entries": [good, dict(good)]}))
+    try:
+        load_baseline(str(path))
+        raise AssertionError("duplicate entries must raise")
+    except ValueError:
+        pass
+    # The well-formed entry loads.
+    path = _write(tmp_path / "good.json", _json.dumps(
+        {"version": 2, "entries": [good]}))
+    assert load_baseline(str(path))[0]["reason"] == "accepted"
+
+
+def test_config_loads_applies_and_cli_overrides(tmp_path):
+    root = tmp_path / "proj"
+    # Borderline entropy (~4.46): only flagged with a lowered
+    # threshold, which the config supplies along with the CI gate.
+    _write(root / "app.js", 'const value = "aB3dF6hJ9kL2mN5pQ8rS1t";')
+    config = _write(tmp_path / "jshunter.toml",
+                    '[jshunter]\nentropy_threshold = 4.4\n'
+                    'fail_on = "medium"\n')
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--config", str(config)])
+    assert code == 1 and "Generic High-Entropy String" in out
+    # CLI overrides config: a higher threshold removes the finding.
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--config", str(config),
+                             "--entropy-threshold", "5.5"])
+    assert code == 0 and "Generic High-Entropy String" not in out
+    # CLI also overrides fail_on from config.
+    _write(root / "app.js", 'fetch("/api/v1/internal/export");')
+    config2 = _write(tmp_path / "gate.toml",
+                     '[jshunter]\nfail_on = "critical"\n')
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--config", str(config2)])
+    assert code == 0
+    code, _, _ = _run_cli(["scan-local", str(root),
+                           "--config", str(config2),
+                           "--fail-on", "info"])
+    assert code == 1
+    # Boolean config + CLI negation override.
+    _write(root / "node_modules" / "pkg" / "x.js",
+           'const b="sk_live_' + "FAKE" * 4 + '1234";')
+    config3 = _write(tmp_path / "vendored.toml",
+                     '[jshunter]\ninclude_vendored = true\n')
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--config", str(config3)])
+    assert "Stripe Live Secret Key" in out
+    code, out, _ = _run_cli(["scan-local", str(root),
+                             "--config", str(config3),
+                             "--no-include-vendored"])
+    assert "Stripe Live Secret Key" not in out
+    # The shipped example config is valid as-is.
+    from pathlib import Path
+    from jshunter.config import load_config
+    example = Path(__file__).resolve().parent.parent / "examples" \
+        / "jshunter.toml"
+    assert load_config(str(example)) == {
+        "fail_on": "high", "entropy_threshold": 4.2}
+
+
+def test_config_strict_validation(tmp_path):
+    from jshunter.config import check_config_applies, load_config
+    bad_documents = [
+        '[jshunter]\nunknown_key = 1\n',
+        '[other]\nfail_on = "high"\n',
+        'fail_on = "high"\n',                       # no [jshunter] table
+        '[jshunter]\nfail_on = "severe"\n',
+        '[jshunter]\nfail_on = 3\n',
+        '[jshunter]\nentropy_threshold = "high"\n',
+        '[jshunter]\nentropy_threshold = 9.9\n',
+        '[jshunter]\nmax_files = true\n',           # bool is not an int
+        '[jshunter]\nmax_files = 0\n',
+        '[jshunter]\nmax_files = 1.5\n',
+        '[jshunter]\ninclude_vendored = "yes"\n',
+        '[jshunter]\nbaseline = ""\n',
+        '[jshunter]\ni_am_authorized = true\n',     # never configurable
+        'this is not toml = =\n',
+        '',
+    ]
+    for document in bad_documents:
+        path = _write(tmp_path / "bad.toml", document)
+        try:
+            load_config(str(path))
+            raise AssertionError(f"must reject config: {document!r}")
+        except ValueError:
+            pass
+    try:
+        load_config(str(tmp_path / "missing.toml"))
+        raise AssertionError("missing config must raise")
+    except ValueError:
+        pass
+    # A known key that does not apply to the command is an error,
+    # not a silent no-op - via the API and through the CLI.
+    config = _write(tmp_path / "local-only.toml",
+                    '[jshunter]\nmax_bytes = 1000\n')
+    try:
+        check_config_applies(load_config(str(config)), "demo",
+                             str(config))
+        raise AssertionError("inapplicable key must raise")
+    except ValueError:
+        pass
+    code, _, err = _run_cli(["demo", "--config", str(config)])
+    assert code == 2 and "does not apply" in err
+    code, _, _ = _run_cli(["demo", "--config",
+                           str(tmp_path / "missing.toml")])
+    assert code == 2
+
+
+def test_json_schema_version_and_context_signal(tmp_path):
+    import json as _json
+    from jshunter.report import JSON_SCHEMA_VERSION, json_report, summarize
+    findings = analyze_text(
+        f'const sessionToken = "{_ENTROPY_STRONG}";', source="app.js")
+    document = _json.loads(json_report(summarize(findings, "local", 1)))
+    assert document["schema_version"] == JSON_SCHEMA_VERSION == 1
+    assert document["tool_version"] == "1.5.0"
+    assert document["results"][0]["context_signal"] == "secret-name"
+    assert _ENTROPY_STRONG not in _json.dumps(document)
+    # And through the CLI --json flag.
+    report = tmp_path / "demo.json"
+    code, _, _ = _run_cli(["demo", "--json", str(report)])
+    assert code == 0
+    document = _json.loads(report.read_text(encoding="utf-8"))
+    assert document["schema_version"] == 1
+    assert document["findings"] == len(document["results"]) >= 8
+
+
+def test_html_interactive_standalone_and_escaped(tmp_path):
+    from jshunter.report import html_report, summarize
+    payload = '<script>alert("x")</script>'
+    findings = [{
+        "type": f"Evil {payload}", "severity": "critical",
+        "confidence": "high", "description": f"desc {payload} & more",
+        "source": f'"{payload}.js', "line": 3,
+        "redacted": "abcd****(len=20)", "entropy": 4.5,
+        "occurrences": 2, "fingerprint": "0123456789abcdef",
+    }, {
+        "type": "Generic High-Entropy String", "severity": "low",
+        "confidence": "low", "description": "downgraded hash-like value",
+        "source": "src/hash.js", "line": 1,
+        "redacted": "xK9mQ2****(len=32)", "entropy": 5.0,
+        "occurrences": 1, "fingerprint": "fedcba9876543210",
+        "context_signal": "innocent-name",
+    }]
+    page = html_report(summarize(findings, f"target {payload}", 2,
+                                 notes=[f"note {payload}"]))
+    # Interactive controls: severity + confidence filters and search.
+    for marker in ('id="filter-severity"', 'id="filter-confidence"',
+                   'id="filter-search"', 'id="filter-reset"',
+                   'id="filter-count"', "addEventListener",
+                   'data-severity="critical"', 'data-confidence="low"',
+                   "data-search=", "Showing 2 of 2"):
+        assert marker in page, marker
+    # Standalone: no external resources of any kind.
+    for marker in ("http://", "https://", "<link", "src=", "@import",
+                   "url("):
+        assert marker not in page, marker
+    assert page.count("<script>") == 1  # only the inline filter script
+    # Full escaping: the payload never appears raw anywhere.
+    assert payload not in page
+    assert "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;" in page
+    # Through the CLI flag on the demo.
+    report = tmp_path / "demo.html"
+    code, _, _ = _run_cli(["demo", "--html", str(report)])
+    assert code == 0
+    page = report.read_text(encoding="utf-8")
+    assert 'id="filter-search"' in page
+    assert "FAKEFAKEFAKEFAKE" not in page
+
+
+def test_pyproject_version_matches_package():
+    import tomllib
+    from pathlib import Path
+    import jshunter
+    root = Path(__file__).resolve().parent.parent
+    with open(root / "pyproject.toml", "rb") as handle:
+        project = tomllib.load(handle)["project"]
+    assert project["version"] == jshunter.__version__ == "1.5.0"
+    assert project["dependencies"] == []  # stdlib only

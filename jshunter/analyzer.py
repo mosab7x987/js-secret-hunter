@@ -45,14 +45,97 @@ _DOMAIN_LIKE = re.compile(
 _FILE_LIKE = re.compile(
     r"\.(?:js|mjs|css|map|json|html?|png|jpe?g|gif|svg|webp|woff2?|ttf|"
     r"ico|txt|xml|wasm)(?:[?#].*)?$", re.I)
-# Context words that make a high-entropy string look like a checksum/hash
-# rather than a credential.
-_HASH_CONTEXT = re.compile(
-    r"integrity|checksum|etag|digest|fingerprint|content[_-]?hash|"
-    r"chunk[_-]?hash|sha(?:1|224|256|384|512)\b|md5\b", re.I)
-_SECRET_CONTEXT = re.compile(
-    r"secret|token|api[_-]?key|auth|password|passwd|credential|private[_-]?key",
-    re.I)
+# --- Contextual scoring for entropy findings (v1.5.0) --------------------
+# Only the name the value is assigned to (or the object key / header label
+# immediately before it) is scored - not the whole file, and not comments
+# or earlier statements. The name is split into words (camelCase,
+# snake_case, kebab-case), so "latestValue" does not trip the "test"
+# signal and "monkey" does not trip "key".
+#
+# Bounds, deliberately narrow because this is still a heuristic with no
+# vendor format behind it:
+#   * confidence is capped at "medium" (never "high") and floored at
+#     "low"; a secret-like name raises it one step, an innocent name
+#     lowers it one step;
+#   * severity is "high" for a secret-like name, "low" for an innocent
+#     name, "medium" otherwise;
+#   * if both signals are present ("publicKey", "testToken",
+#     "passwordHash") the innocent signal wins - the finding is
+#     downgraded, never suppressed;
+#   * the one hard exclusion left is an SRI/integrity-style context
+#     ("integrity", "etag", "sri" as the assigned name): those values
+#     are public by design. A generic "hash"/"checksum" name only
+#     downgrades, since a leaked password hash is still sensitive.
+_SECRET_NAME_WORDS = frozenset({
+    "key", "keys", "token", "tokens", "secret", "secrets", "password",
+    "passwords", "passwd", "pwd", "credential", "credentials", "auth",
+    "authorization", "bearer",
+    "private", "signing", "encryption", "apikey", "secretkey",
+    "accesstoken", "authtoken", "refreshtoken", "sessiontoken",
+    "clientsecret", "masterkey", "privatekey",
+})
+_INNOCENT_NAME_WORDS = frozenset({
+    "hash", "hashes", "checksum", "checksums", "digest", "fingerprint",
+    "uuid", "guid", "example", "examples", "test", "tests", "testing",
+    "fixture", "fixtures", "mock", "sample", "demo", "placeholder",
+    "dummy", "fake", "public", "publishable", "cache", "cached",
+    "build", "commit", "revision", "nonce", "sha", "sha1", "sha224",
+    "sha256", "sha384", "sha512", "md5", "crc", "crc32",
+})
+# Public-by-design integrity values: excluded, not merely downgraded.
+_INTEGRITY_NAME_WORDS = frozenset({"integrity", "etag", "sri"})
+# "name =" / "name:" / '"x-api-key":' / "config.apiKey =" right before
+# the opening quote, optionally with a Bearer scheme in between.
+_ASSIGNED_NAME = re.compile(
+    r'(?:^|[^\w$-])(?P<name>[A-Za-z_$][\w$-]*|"(?:[^"\\]{1,64})"'
+    r"|'(?:[^'\\]{1,64})')\s*[:=]\s*(?:[Bb]earer\s*)?$")
+# Header-style label: setHeader("x-api-key", "...") - the quoted label
+# immediately before the value.
+_LABEL_NAME = re.compile(r"""(["'])([^"'\n]{1,64})\1\s*,\s*$""")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _name_words(name: str) -> set[str]:
+    """Split an identifier/label into lowercase words for context scoring."""
+    words: set[str] = set()
+    for chunk in re.split(r"[^A-Za-z0-9]+", name.strip("\"'")):
+        if not chunk:
+            continue
+        for part in _CAMEL_BOUNDARY.split(chunk):
+            lowered = part.lower()
+            words.add(lowered)
+            # "sha256" -> also "sha"; "test123" -> also "test".
+            stripped = lowered.rstrip("0123456789")
+            if stripped:
+                words.add(stripped)
+    return words
+
+
+def entropy_context_signal(context: str) -> str:
+    """Classify the name a quoted value is assigned to.
+
+    ``context`` is the text immediately before the opening quote.
+    Returns "secret-name", "innocent-name", "integrity" or "neutral".
+    Only the assignment target / object key / header label directly
+    before the value counts; earlier statements and comments do not.
+    """
+    segment = context.rsplit(";", 1)[-1]
+    match = _ASSIGNED_NAME.search(segment)
+    if match is not None:
+        name = match.group("name")
+    else:
+        label = _LABEL_NAME.search(segment)
+        if label is None:
+            return "neutral"
+        name = label.group(2)
+    words = _name_words(name)
+    if words & _INTEGRITY_NAME_WORDS:
+        return "integrity"
+    if words & _INNOCENT_NAME_WORDS:
+        return "innocent-name"
+    if words & _SECRET_NAME_WORDS:
+        return "secret-name"
+    return "neutral"
 
 
 def shannon_entropy(value: str) -> float:
@@ -143,12 +226,17 @@ def validate_entropy_threshold(value: float | None) -> float | None:
 
 def _entropy_candidate(value: str, context: str,
                        entropy_threshold: float | None = None
-                       ) -> tuple[str, str] | None:
+                       ) -> tuple[str, str, str] | None:
     """Classify a quoted string as a generic high-entropy secret, or None.
 
-    Returns (severity, confidence). Exclusions target the usual false
-    positives: hex hashes, UUIDs, URLs/domains, data URIs, SRI hashes,
-    file names and placeholders.
+    Returns (severity, confidence, context_signal). Exclusions target
+    the usual false positives: hex hashes, UUIDs, URLs/domains, data
+    URIs, SRI hashes, file names, placeholders and integrity/etag
+    contexts. The assigned name then adjusts severity/confidence
+    within the bounds documented at ``entropy_context_signal``:
+    secret-like name -> high severity, confidence up one step (capped
+    at medium); innocent name -> low severity, confidence down one
+    step (floored at low), still reported.
     """
     if not _TOKEN_SHAPE.match(value):
         return None
@@ -163,8 +251,9 @@ def _entropy_candidate(value: str, context: str,
         return None  # MD5/SHA-*/git-style hex digest, not a credential shape
     if _DOMAIN_LIKE.match(value) or _FILE_LIKE.search(value):
         return None
-    if _HASH_CONTEXT.search(context):
-        return None
+    signal = entropy_context_signal(context)
+    if signal == "integrity":
+        return None  # SRI/etag value, public by design
     # Repetition of a short unit ("abcabcabc...") is not a secret.
     for unit in range(1, 9):
         if len(value) % unit == 0 and value == value[:unit] * (len(value) // unit):
@@ -179,11 +268,13 @@ def _entropy_candidate(value: str, context: str,
         (4.3 if len(value) >= 40 else 4.5)
     if entropy < threshold:
         return None
-    if _SECRET_CONTEXT.search(context):
-        return "high", "medium"
-    if entropy >= 5.0 and len(value) >= 32:
-        return "medium", "medium"
-    return "medium", "low"
+    # Base confidence from strength alone; context moves it one step.
+    strong = entropy >= 5.0 and len(value) >= 32
+    if signal == "secret-name":
+        return "high", "medium", signal
+    if signal == "innocent-name":
+        return "low", "low", signal
+    return "medium", ("medium" if strong else "low"), signal
 
 
 def _candidate_rank(c: dict) -> tuple:
@@ -323,15 +414,31 @@ def analyze_text(text: str, source: str = "<inline>",
 
     for match in _QUOTED.finditer(text):
         value = match.group(2)
-        context = text[max(0, match.start() - 60):match.start()]
+        # Bounded look-back: enough for a long assignment target or
+        # header label, never the whole file.
+        context = text[max(0, match.start() - 120):match.start()]
         classified = _entropy_candidate(value, context, entropy_threshold)
         if classified is None:
             continue
-        severity, confidence = classified
+        severity, confidence, signal = classified
+        if signal == "secret-name":
+            description = (
+                "Quoted high-entropy string assigned to a secret-like "
+                "name, with no vendor format; heuristic only - verify "
+                "manually, it may be a public or short-lived token.")
+        elif signal == "innocent-name":
+            description = (
+                "Quoted high-entropy string assigned to a name "
+                "suggesting a hash, ID, example or test value; "
+                "downgraded, not suppressed - verify manually.")
+        else:
+            description = (
+                "Quoted high-entropy string with no vendor format; "
+                "heuristic only - verify manually, it may be a hash, "
+                "ID or public token.")
         add("Generic High-Entropy String", severity, confidence,
-            "Quoted high-entropy string with no vendor format; heuristic "
-            "only - verify manually, it may be a hash, ID or public token.",
-            value, match.start(2), match.end(2), generic=True)
+            description, value, match.start(2), match.end(2),
+            generic=True, extra={"context_signal": signal})
 
     kept: list[dict] = []
     for candidate in sorted(candidates, key=_candidate_rank):
